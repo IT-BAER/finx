@@ -35,7 +35,8 @@ $$;
 -- neither stay as they are. After a swap the source is the old target (never account-like),
 -- so a re-run leaves the row alone. Mirrors are server-made from an expense and never swapped.
 -- A target also counts as account-like when the user has a sources row of that name that never
--- pays an income: the app picks income targets from the sources list, web payers come from targets.
+-- pays an income (the app picks income targets from the sources list, web payers come from targets),
+-- or when it receives an income from a payer that is not account-like (app convention: payer -> account).
 DO $$
 DECLARE
   n_swapped INTEGER;
@@ -62,7 +63,15 @@ BEGIN
   UNION
   SELECT s.user_id, LOWER(TRIM(s.name)) FROM sources s
   WHERE s.user_id IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.source_id = s.id AND t.type = 'income');
+    AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.source_id = s.id AND t.type = 'income')
+  UNION
+  SELECT t.user_id, LOWER(TRIM(tg.name))
+  FROM transactions t
+  JOIN targets tg ON tg.id = t.target_id
+  JOIN sources s ON s.id = t.source_id
+  WHERE t.type = 'income' AND t.user_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM finx_account_names a
+                    WHERE a.user_id = t.user_id AND a.lname = LOWER(TRIM(s.name)));
 
   DROP TABLE IF EXISTS finx_income_swap;
   CREATE TEMP TABLE finx_income_swap AS

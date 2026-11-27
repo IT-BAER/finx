@@ -60,3 +60,11 @@ test("025 keeps incomes whose target is an own account row (app convention)", ()
   assert.match(sql, /AS tgt_acct/);
   assert.ok(sql.slice(sql.indexOf("AS src_acct"), sql.indexOf("AS tgt_acct")).includes("finx_account_targets"));
 });
+
+test("025 counts a target that receives an income from a non-account payer as an account", () => {
+  const sql = read("025-accounts.sql");
+  const targets = sql.slice(sql.indexOf("CREATE TEMP TABLE finx_account_targets"), sql.indexOf("CREATE TEMP TABLE finx_income_swap"));
+  assert.match(targets, /JOIN targets tg ON tg\.id = t\.target_id/);
+  assert.match(targets, /t\.type = 'income'/);
+  assert.match(targets, /NOT EXISTS \(SELECT 1 FROM finx_account_names a/);
+});
