@@ -107,6 +107,9 @@ const updateSource = async (req, res) => {
     if (!updatedSource) {
       return res.status(404).json({ message: "Source not found" });
     }
+    if (updatedSource.conflict) {
+      return res.status(409).json({ code: updatedSource.conflict, message: "Name already in use" });
+    }
     res.json({
       success: true,
       source: updatedSource,
@@ -177,9 +180,17 @@ const updateAccount = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const body = req.body || {};
-    const owned = await db.query("SELECT id FROM sources WHERE id = $1 AND user_id = $2", [id, req.user.id]);
+    const owned = await db.query(
+      `SELECT id, finx_is_shadow_source(user_id, name, id) AS is_shadow
+       FROM sources WHERE id = $1 AND user_id = $2`,
+      [id, req.user.id],
+    );
     if (owned.rows.length === 0) {
       return res.status(404).json({ message: "Source not found" });
+    }
+    // A write member's same-named copy of a shared account is not an account of its own.
+    if (body.is_account === true && owned.rows[0].is_shadow) {
+      return res.status(409).json({ code: "SHADOW_SOURCE", message: "This account is shared with you" });
     }
 
     const sets = [];

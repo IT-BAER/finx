@@ -74,7 +74,35 @@ async function renameRules(client, userId, oldName, newName) {
   );
 }
 
-/** Renames the user's source in one transaction; null when the user does not own it. */
+// A rename must not fold unrelated rows together: another own source of that name (UNIQUE would
+// answer 500), a vendor someone pays under that name, or a write member's own source of that name.
+async function findConflict(client, { userId, sourceId, oldName, newName, follow, members }) {
+  const taken = await client.query(
+    `SELECT id FROM sources WHERE user_id = $1 AND id <> $2 AND LOWER(TRIM(name)) = LOWER(TRIM($3::text)) LIMIT 1`,
+    [userId, sourceId, newName],
+  );
+  if (taken.rows.length > 0) return "NAME_TAKEN";
+  if (!follow || norm(oldName) === norm(newName)) return null;
+  for (const u of [userId, ...members]) {
+    const vendor = await client.query(
+      `SELECT 1 FROM targets tg JOIN transactions t ON t.target_id = tg.id
+       WHERE tg.user_id = $1 AND LOWER(TRIM(tg.name)) = LOWER(TRIM($2::text))
+         AND LOWER(TRIM(tg.name)) <> LOWER(TRIM($3::text)) AND t.type = 'expense' LIMIT 1`,
+      [u, newName, oldName],
+    );
+    if (vendor.rows.length > 0) return "NAME_IN_USE";
+    if (u === userId) continue;
+    const own = await client.query(
+      `SELECT 1 FROM sources WHERE user_id = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2::text))
+         AND LOWER(TRIM(name)) <> LOWER(TRIM($3::text)) LIMIT 1`,
+      [u, newName, oldName],
+    );
+    if (own.rows.length > 0) return "NAME_IN_USE";
+  }
+  return null;
+}
+
+/** Renames the user's source in one transaction; null when not owned, { conflict } when refused. */
 async function renameSource({ sourceId, userId, name }, pool = require("../config/db").pool, fkRefs = FK_REFS) {
   const newName = String(name).trim();
   const client = await pool.connect();
@@ -99,6 +127,11 @@ async function renameSource({ sourceId, userId, name }, pool = require("../confi
         [userId, sourceId],
       )).rows.map((r) => r.member_id)
       : [];
+    const conflict = await findConflict(client, { userId, sourceId, oldName, newName, follow, members });
+    if (conflict) {
+      await client.query("ROLLBACK");
+      return { conflict };
+    }
     const updated = await client.query(
       "UPDATE sources SET name = $1 WHERE id = $2 RETURNING *",
       [newName, sourceId],

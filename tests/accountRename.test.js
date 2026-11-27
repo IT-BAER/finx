@@ -54,7 +54,7 @@ test("mergeStatements renames the kept row after the merge", () => {
   assert.deepEqual(mergeStatements("targets", null, "Main"), []);
 });
 
-function fakePool({ source, members = [], rows = {}, failOn } = {}) {
+function fakePool({ source, members = [], rows = {}, failOn, taken = false, expenseTargets = [] } = {}) {
   const calls = [];
   let released = false;
   const client = {
@@ -65,6 +65,13 @@ function fakePool({ source, members = [], rows = {}, failOn } = {}) {
       if (s.startsWith("SELECT * FROM sources")) return { rows: source ? [source] : [] };
       if (s.startsWith("SELECT DISTINCT member_id")) return { rows: members.map((m) => ({ member_id: m })) };
       if (s.startsWith("UPDATE sources SET name = $1 WHERE id = $2 RETURNING")) return { rows: [{ ...source, name: params[0] }] };
+      if (s.startsWith("SELECT id FROM sources WHERE user_id = $1 AND id <> $2")) return { rows: taken ? [{ id: 99 }] : [] };
+      if (s.startsWith("SELECT 1 FROM targets")) return { rows: expenseTargets.includes(params[0]) ? [{ "?column?": 1 }] : [] };
+      if (s.startsWith("SELECT 1 FROM sources")) {
+        const norm = (x) => String(x).trim().toLowerCase();
+        const hit = (rows[`sources:${params[0]}`] || []).some((r) => norm(r.name) === norm(params[1]) && norm(r.name) !== norm(params[2]));
+        return { rows: hit ? [{ "?column?": 1 }] : [] };
+      }
       const m = s.match(/^SELECT id, name FROM (sources|targets)/);
       if (m) return { rows: rows[`${m[1]}:${params[0]}`] || [] };
       return { rows: [], rowCount: 0 };
@@ -110,7 +117,7 @@ test("renameSource carries the rename to each write-level member's shadow, targe
     members: [5],
     rows: {
       "targets:1": [{ id: 7, name: "Giro" }],
-      "sources:5": [{ id: 20, name: "Main" }, { id: 21, name: "giro" }],
+      "sources:5": [{ id: 20, name: "giro" }, { id: 21, name: "Giro" }],
       "targets:5": [{ id: 30, name: "Giro" }],
     },
   });
@@ -123,9 +130,10 @@ test("renameSource carries the rename to each write-level member's shadow, targe
     "members are read before the account name changes");
   for (const [table, col] of FK_REFS.sources) {
     const c = f.calls.find((x) => x.sql.startsWith(`UPDATE ${table} SET ${col} = $1`));
-    assert.deepEqual(c.params, [20, [21]], `member ${table}.${col} repointed to their own Main`);
+    assert.deepEqual(c.params, [20, [21]], `member ${table}.${col}: case variants fold into one shadow`);
   }
   assert.deepEqual(f.calls.find((x) => x.sql.startsWith("DELETE FROM sources")).params, [[21]]);
+  assert.ok(f.calls.some((x) => x.sql.startsWith("UPDATE sources SET name = $1 WHERE id = $2") && x.params[1] === 20));
   assert.ok(f.calls.some((x) => x.sql.startsWith("UPDATE targets SET name") && x.params[1] === 30));
   for (const table of ["recurring_transactions", "merchant_rules"]) {
     assert.ok(f.calls.some((x) => x.sql.startsWith(`UPDATE ${table}`) && x.params[0] === 5), `member ${table}`);
@@ -135,7 +143,7 @@ test("renameSource carries the rename to each write-level member's shadow, targe
 test("renameSource on a payee renames only the sources row", async () => {
   const f = fakePool({ source: { id: 11, user_id: 1, name: "Shop", is_account: false } });
   await renameSource({ sourceId: 11, userId: 1, name: "Store" }, f.pool);
-  const rest = f.sqls().filter((s) => !/^(BEGIN|COMMIT|SELECT \* FROM sources)/.test(s));
+  const rest = f.sqls().filter((s) => !/^(BEGIN|COMMIT|SELECT \* FROM sources|SELECT id FROM sources)/.test(s));
   assert.deepEqual(rest.map((s) => s.split(" ").slice(0, 2).join(" ")), ["UPDATE sources"]);
 });
 
@@ -156,4 +164,46 @@ test("renameSource rolls back and rethrows when a step fails", async () => {
   assert.equal(f.sqls().at(-1), "ROLLBACK");
   assert.ok(!f.sqls().includes("COMMIT"));
   assert.equal(f.isReleased(), true);
+});
+
+const noWrites = (f) => !f.sqls().some((x) => /^(UPDATE|DELETE)/.test(x));
+
+test("renameSource answers NAME_TAKEN when another own source has the new name", async () => {
+  const f = fakePool({ source: { id: 11, user_id: 1, name: "Shop", is_account: false }, taken: true });
+  assert.deepEqual(await renameSource({ sourceId: 11, userId: 1, name: "Store" }, f.pool), { conflict: "NAME_TAKEN" });
+  assert.ok(noWrites(f));
+  assert.equal(f.sqls().at(-1), "ROLLBACK");
+  assert.equal(f.isReleased(), true);
+});
+
+test("renameSource answers NAME_IN_USE when the new name is a vendor the owner pays", async () => {
+  const f = fakePool({ source: giro, rows: { "targets:1": [{ id: 3, name: "Main" }, { id: 7, name: "Giro" }] }, expenseTargets: [1] });
+  assert.deepEqual(await renameSource({ sourceId: 11, userId: 1, name: "Main" }, f.pool), { conflict: "NAME_IN_USE" });
+  assert.ok(noWrites(f));
+  const check = f.calls.find((x) => x.sql.startsWith("SELECT 1 FROM targets"));
+  assert.deepEqual(check.params, [1, "Main", "Giro"]);
+  assert.match(check.sql, /t\.type = 'expense'/);
+});
+
+test("renameSource answers NAME_IN_USE when a write member has an unrelated source of the new name", async () => {
+  const f = fakePool({
+    source: giro,
+    members: [5],
+    rows: { "targets:1": [{ id: 7, name: "Giro" }], "sources:5": [{ id: 20, name: "Main" }, { id: 21, name: "giro" }] },
+  });
+  assert.deepEqual(await renameSource({ sourceId: 11, userId: 1, name: "Main" }, f.pool), { conflict: "NAME_IN_USE" });
+  assert.ok(noWrites(f));
+});
+
+test("renameSource answers NAME_IN_USE when the new name is a vendor a write member pays", async () => {
+  const f = fakePool({ source: giro, members: [5], rows: { "targets:1": [{ id: 7, name: "Giro" }] }, expenseTargets: [5] });
+  assert.deepEqual(await renameSource({ sourceId: 11, userId: 1, name: "Main" }, f.pool), { conflict: "NAME_IN_USE" });
+  assert.ok(noWrites(f));
+});
+
+test("renameSource case-only rename skips the vendor and member checks", async () => {
+  const f = fakePool({ source: { ...giro, name: "giro" }, members: [5], rows: { "targets:1": [{ id: 7, name: "giro" }] }, expenseTargets: [1, 5] });
+  const out = await renameSource({ sourceId: 11, userId: 1, name: "Giro" }, f.pool);
+  assert.equal(out.name, "Giro");
+  assert.ok(!f.sqls().some((x) => x.startsWith("SELECT 1 FROM")));
 });
