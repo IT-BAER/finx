@@ -15,6 +15,7 @@ import Import from "../components/Import.jsx";
 import Export from "../components/Export.jsx";
 import Modal from "../components/Modal.jsx";
 import Icon from "../components/Icon.jsx";
+import CategoryTreeSettings from "../components/CategoryTreeSettings.jsx";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage";
 
 const Settings = () => {
@@ -617,6 +618,35 @@ const Settings = () => {
                     </div>
                   </form>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Accounts and vendor rules sub-pages */}
+          <div className="card mt-8">
+            <div className="card-body space-y-4">
+              {[
+                { path: "/accounts", icon: "/icons/currency-euro.svg", title: t("accountsTitle"), desc: t("accountsDescription") },
+                { path: "/rules", icon: "/icons/browse.svg", title: t("rulesTitle"), desc: t("rulesDescription") },
+              ].map((entry) => (
+                <div key={entry.path} className="flex items-center justify-between gap-3 p-4 rounded-lg bg-surface-muted">
+                  <div className="flex items-center min-w-0">
+                    <span className="icon-wrap icon-wrap-md icon-wrap-circle mr-3 shrink-0">
+                      <Icon src={entry.icon} size="md" variant="strong" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-medium">{entry.title}</div>
+                      <div className="text-xs text-muted mt-1 leading-tight">{entry.desc}</div>
+                    </div>
+                  </div>
+                  <Button type="button" variant="primary" size="sm" onClick={() => navigate(entry.path)}>
+                    {t("manage")}
+                  </Button>
+                </div>
+              ))}
+              <div>
+                <h3 className="font-medium mb-2">{t("parentCategory")}</h3>
+                <CategoryTreeSettings />
               </div>
             </div>
           </div>

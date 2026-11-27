@@ -119,9 +119,9 @@ export default function UpcomingBillsCard({ days = 7, limit = 5, className = "" 
                   {bill.title}
                 </span>
                 <span className={`text-xs font-bold mt-0.5 ${
-                  bill.type === "expense" ? "text-red-500 dark:text-red-400" : "text-emerald-500 dark:text-emerald-400"
+                  bill.type === "transfer" ? "text-app" : bill.type === "expense" ? "text-red-500 dark:text-red-400" : "text-emerald-500 dark:text-emerald-400"
                 }`}>
-                  {bill.type === "expense" ? "-" : "+"}{formatCurrency(bill.amount)}
+                  {bill.type === "transfer" ? "" : bill.type === "expense" ? "-" : "+"}{formatCurrency(bill.amount)}
                 </span>
               </motion.div>
             ))}

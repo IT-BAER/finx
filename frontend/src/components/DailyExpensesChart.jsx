@@ -3,6 +3,7 @@ import offlineAPI from "../services/offlineAPI";
 import AnimatedBarChart from "./AnimatedBarChart.jsx";
 import { useTranslation } from "../hooks/useTranslation";
 import { getLocaleString } from "../utils/locale";
+import { countsAsExpense } from "../utils/txnInclusion";
 
 function toDate(value) {
   if (typeof value === "string" && /\d{4}-\d{2}-\d{2}/.test(value)) {
@@ -38,7 +39,7 @@ export default function DailyExpensesChart({ startDate, endDate, timeRange }) {
       end.setHours(23, 59, 59, 999);
 
       const expenses = (all || [])
-        .filter((tx) => String(tx.type).toLowerCase() === "expense")
+        .filter(countsAsExpense)
         .filter((tx) => {
           const d = new Date(tx.date);
           return d >= start && d <= end;

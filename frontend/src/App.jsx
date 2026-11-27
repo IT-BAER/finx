@@ -49,6 +49,8 @@ const EditSharing = lazy(() => import("./pages/EditSharing.jsx"));
 const UserManagement = lazy(() => import("./pages/UserManagement.jsx"));
 const AdminTaxonomy = lazy(() => import("./pages/AdminTaxonomy.jsx"));
 const AdminDashboard = lazy(() => import("./pages/AdminDashboard.jsx"));
+const Accounts = lazy(() => import("./pages/Accounts.jsx"));
+const Rules = lazy(() => import("./pages/Rules.jsx"));
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import { hapticTap } from "./utils/haptics.js";
 
@@ -534,6 +536,38 @@ function App() {
                               }
                             >
                               <ComponentWrapper Component={UserManagement} />
+                            </Suspense>
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="/accounts"
+                        element={
+                          <ProtectedRoute offlineDisabled>
+                            <Suspense
+                              fallback={
+                                <div className="flex items-center justify-center h-full">
+                                  <div className="spinner"></div>
+                                </div>
+                              }
+                            >
+                              <ComponentWrapper Component={Accounts} />
+                            </Suspense>
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="/rules"
+                        element={
+                          <ProtectedRoute offlineDisabled>
+                            <Suspense
+                              fallback={
+                                <div className="flex items-center justify-center h-full">
+                                  <div className="spinner"></div>
+                                </div>
+                              }
+                            >
+                              <ComponentWrapper Component={Rules} />
                             </Suspense>
                           </ProtectedRoute>
                         }

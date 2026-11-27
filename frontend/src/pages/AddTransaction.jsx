@@ -1,3 +1,4 @@
+import { groupedCategoryOptions } from "../utils/categoryTree";
 import { useState, useEffect, useMemo } from "react";
 import "../utils/haptics.js";
 import { useNavigate } from "react-router-dom";
@@ -13,6 +14,7 @@ import { motion } from "framer-motion";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage";
 
 import Card from "../components/Card";
+import { buildTxnPayload } from "../utils/txnPayload";
 const AddTransaction = () => {
   // React Query hooks for reference data
   const { data: categoriesData = [] } = useCategories();
@@ -82,15 +84,16 @@ const AddTransaction = () => {
     recurrence_interval: 1,
     end_date: "",
     max_occurrences: "",
+    exclude_from_reports: false,
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const navigate = useNavigate();
   const { t, language, formatCurrency } = useTranslation();
 
-  // Ensure category is cleared whenever type switches to income (defensive)
+  // Only expenses carry a category: clear it whenever the type leaves expense (defensive)
   useEffect(() => {
-    if (formData.type === "income" && formData.category) {
+    if (formData.type !== "expense" && formData.category) {
       setFormData((f) => ({ ...f, category: "", category_id: "" }));
     }
   }, [formData.type]);
@@ -99,7 +102,7 @@ const AddTransaction = () => {
     const { name, value } = e.target;
     // When switching to income clear category and category_id
     if (name === "type") {
-      if (value === "income") {
+      if (value !== "expense") {
         setFormData({ ...formData, type: value, category: "", category_id: "" });
       } else {
         setFormData({ ...formData, type: value });
@@ -118,14 +121,28 @@ const AddTransaction = () => {
   const catTrim = String(formData.category || "").trim();
   const srcTrim = String(formData.source || "").trim();
   const tgtTrim = String(formData.target || "").trim();
-  if ((formData.type !== "income" && !catTrim) || !formData.amount || !formData.date || (formData.type === "income" && !String(formData.description || "").trim())) {
+  const isTransferType = formData.type === "transfer";
+  if (isTransferType) {
+    const transferError = !srcTrim || !tgtTrim
+      ? t("transferAccountsRequired")
+      : srcTrim.toLowerCase() === tgtTrim.toLowerCase()
+        ? t("transferSameAccount")
+        : "";
+    if (transferError) {
+      setError(transferError);
+      window.toastWithHaptic?.error(transferError);
+      setLoading(false);
+      return;
+    }
+  }
+  if ((formData.type === "expense" && !catTrim) || !formData.amount || !formData.date || (formData.type === "income" && !String(formData.description || "").trim())) {
         setError(t("pleaseFillAllRequiredFields"));
         setLoading(false);
         return;
       }
 
       // For expenses, source is required
-  if (formData.type !== "income" && !srcTrim) {
+  if (formData.type === "expense" && !srcTrim) {
         setError(t("pleaseProvideSource") || t("pleaseFillAllRequiredFields"));
         setLoading(false);
         return;
@@ -170,28 +187,10 @@ const AddTransaction = () => {
       // Default empty target to localized "Misc"
       const defaultTarget = t("misc");
       
-      let dataToSend;
-      if (formData.type === "income") {
-        // For income transactions, swap source and target in the backend payload
-        // Frontend: source = refund origin (Amazon), target = destination (Bank)
-        // Backend: source = destination (Bank), target = refund origin (Amazon)
-        dataToSend = {
-          ...formData,
-          category: "", // Income has no category
-          category_id: null,
-          source: String(formData.target || "").trim(), // Backend source = frontend target
-          target: String(formData.source || "").trim() || defaultTarget, // Backend target = frontend source
-        };
-      } else {
-        // For expense transactions, keep normal mapping
-        dataToSend = {
-          ...formData,
-          category: String(formData.category || "").trim(),
-          source: String(formData.source || "").trim(),
-          target: String(formData.target || "").trim() || defaultTarget,
-          category_id:
-            categories.find((c) => String(c.name || "").trim().toLowerCase() === String(formData.category || "").trim().toLowerCase())?.id || null,
-        };
+      const dataToSend = buildTxnPayload(formData, defaultTarget);
+      if (formData.type === "expense") {
+        dataToSend.category_id =
+          categories.find((c) => String(c.name || "").trim().toLowerCase() === String(formData.category || "").trim().toLowerCase())?.id || null;
       }
 
       // Always create the base transaction first
@@ -229,6 +228,7 @@ const AddTransaction = () => {
           recurrence_interval: 1,
           end_date: "",
           max_occurrences: "",
+          exclude_from_reports: false,
         });
       }
     } catch (err) {
@@ -240,6 +240,8 @@ const AddTransaction = () => {
       setLoading(false);
     }
   };
+
+  const isTransferForm = formData.type === "transfer";
 
   // Listen for programmatic submit event from mobile FAB when already on add page
   useEffect(() => {
@@ -310,7 +312,7 @@ const AddTransaction = () => {
                 <label htmlFor="type" className="form-label">
                   {t("type")} *
                 </label>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-3 gap-2 sm:gap-4">
                   <motion.label
                     className={`flex items-center justify-center p-4 rounded-lg border cursor-pointer transition-all duration-200 ${formData.type === "income" ? "border-green-500 bg-green-50 dark:bg-green-900/20" : "border-line hover:border-muted"}`}
                     whileTap={{ scale: 0.95 }}
@@ -375,6 +377,38 @@ const AddTransaction = () => {
                       <span className="font-medium">{t("expense")}</span>
                     </div>
                   </motion.label>
+                  <motion.label
+                    className={`flex items-center justify-center p-4 rounded-lg border cursor-pointer transition-all duration-200 ${formData.type === "transfer" ? "border-accent bg-accent/10" : "border-line hover:border-line "}`}
+                    whileTap={{ scale: 0.95 }}
+                    transition={{ type: "spring", stiffness: 800, damping: 30 }}
+                    onClick={() => setFormData({ ...formData, type: "transfer", category: "", category_id: "", exclude_from_reports: false })}
+                  >
+                    <input
+                      type="radio"
+                      name="type"
+                      value="transfer"
+                      checked={formData.type === "transfer"}
+                      onChange={handleChange}
+                      className="sr-only"
+                    />
+                    <div className="flex items-center">
+                      <svg
+                        className="w-5 h-5 text-accent mr-2"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        xmlns="http://www.w3.org/2000/svg"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth="2"
+                          d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+                        ></path>
+                      </svg>
+                      <span className="font-medium">{t("transfer")}</span>
+                    </div>
+                  </motion.label>
                 </div>
               </div>
 
@@ -390,14 +424,15 @@ const AddTransaction = () => {
                 />
               </div>
 
-              {formData.type !== "income" && (
+              {formData.type === "expense" && (
               <div className="form-group">
                 <DropdownWithInput
                   id="category"
                   name="category"
                   label={t("category")}
                   required={true}
-                  options={categories.map((c) => c.name).filter(Boolean)}
+                  options={groupedCategoryOptions(categories).map((o) => o.name).filter(Boolean)}
+                  optionLabel={(name) => groupedCategoryOptions(categories).find((o) => o.name === name)?.label ?? name}
                   value={formData.category || ""}
                   onChange={(e) => {
                     const next = e.target.value;
@@ -470,7 +505,7 @@ const AddTransaction = () => {
                 <DropdownWithInput
                   id="source"
                   name="source"
-                  label={t("source")}
+                  label={isTransferForm ? t("fromAccount") : t("source")}
                   required={formData.type !== "income"}
                   options={formData.type === "income" ? targets : sources}
                   value={formData.source || ""}
@@ -510,9 +545,13 @@ const AddTransaction = () => {
                 <DropdownWithInput
                   id="target"
                   name="target"
-                  label={t("target")}
-                  required={formData.type === "income"}
-                  options={formData.type === "income" ? sources : targets}
+                  label={isTransferForm ? t("toAccount") : t("target")}
+                  required={formData.type !== "expense"}
+                  options={
+                    isTransferForm
+                      ? sources.filter((n) => n.trim().toLowerCase() !== String(formData.source || "").trim().toLowerCase())
+                      : formData.type === "income" ? sources : targets
+                  }
                   value={formData.target || ""}
                   onChange={(e) => {
                     const next = e.target.value;
@@ -546,6 +585,22 @@ const AddTransaction = () => {
                 />
               </div>
             </div>
+
+            {!isTransferForm && (
+              <div className="form-group">
+                <label className="flex items-center space-x-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    name="exclude_from_reports"
+                    checked={!!formData.exclude_from_reports}
+                    onChange={(e) => setFormData({ ...formData, exclude_from_reports: e.target.checked })}
+                    className="w-4 h-4 text-blue-600 bg-surface-muted border-line rounded focus:ring-blue-500 dark:focus:ring-blue-600 focus:ring-2"
+                  />
+                  <span className="text-sm font-medium text-app">{t("excludeFromReports")}</span>
+                </label>
+                <p className="text-xs text-muted mt-1 ml-7">{t("excludeFromReportsHelp")}</p>
+              </div>
+            )}
 
             {/* Recurring Transaction Options */}
             <div className="border-t pt-6">

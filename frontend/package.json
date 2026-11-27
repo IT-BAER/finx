@@ -7,6 +7,7 @@
   "scripts": {
     "start": "vite",
     "build": "vite build",
+    "test": "vitest run",
     "serve": "vite preview",
     "audit": "npm audit --audit-level moderate",
     "update-deps": "npm update"
@@ -32,6 +33,7 @@
     "postcss": "^8.4.49",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
-    "vite": "^6.4.5"
+    "vite": "^6.4.5",
+    "vitest": "^5.0.5"
   }
 }

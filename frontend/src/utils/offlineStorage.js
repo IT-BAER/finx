@@ -7,6 +7,7 @@ const DB_NAME = "FinXOfflineDB";
 const DB_VERSION = 1;
 
 import connectivity, { getIsOnline } from "../services/connectivity.js";
+import { CLIENT_FEATURES_HEADER, CLIENT_FEATURES } from "../services/clientFeatures.js";
 
 class OfflineStorage {
   constructor() {
@@ -450,7 +451,7 @@ class OfflineStorage {
   async syncItem(item) {
     if (!this.db) await this.initDB();
     const token = localStorage.getItem("token");
-    const headers = { "Content-Type": "application/json" };
+    const headers = { "Content-Type": "application/json", [CLIENT_FEATURES_HEADER]: CLIENT_FEATURES };
     if (token) headers["Authorization"] = `Bearer ${token}`;
 
     const resp = await fetch(item.endpoint, {
@@ -487,6 +488,7 @@ class OfflineStorage {
                 category: local.category_name || local.category || null,
                 source: local.source_name || local.source || null,
                 target: local.target_name || local.target || null,
+                exclude_from_reports: !!local.exclude_from_reports,
               };
             }
           }
@@ -503,6 +505,7 @@ class OfflineStorage {
             category: d.category || d.category_name || null,
             source: d.source || d.source_name || null,
             target: d.target || d.target_name || null,
+            exclude_from_reports: !!d.exclude_from_reports,
           };
         }
 

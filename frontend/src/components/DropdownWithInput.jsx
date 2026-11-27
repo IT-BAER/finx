@@ -4,6 +4,8 @@ import { motion, AnimatePresence } from "framer-motion";
 
 const DropdownWithInput = ({
   options = [],
+  // Optional display text per option (e.g. "Parent › Child"); the value stays the option itself.
+  optionLabel = null,
   value = "",
   onChange,
   onCreate,
@@ -39,7 +41,7 @@ const DropdownWithInput = ({
       setFilteredOptions(
         options
           .map((o) => (typeof o === "string" ? o.trim() : o))
-          .filter((option) => option.toLowerCase().includes(needle)),
+          .filter((option) => String(optionLabel ? optionLabel(option) : option).toLowerCase().includes(needle)),
       );
     }
   }, [options, inputValue, showAllOptions]);
@@ -295,7 +297,7 @@ const DropdownWithInput = ({
                         handleOptionSelect(option);
                       }}
                     >
-                      {option}
+                      {optionLabel ? optionLabel(option) : option}
                     </div>
                   ))
                 ) : (

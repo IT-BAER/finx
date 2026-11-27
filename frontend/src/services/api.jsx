@@ -12,10 +12,16 @@ import { getDeviceInfo } from "../utils/deviceInfo";
 import cache, { getCachedData, setCachedData, cacheKeys } from "../utils/cache";
 import offlineStorage from "../utils/offlineStorage.js";
 import { getIsOnline } from "./connectivity.js";
+import { mapFireflyRow } from "../utils/fireflyImport.js";
+import { CLIENT_FEATURES_HEADER, CLIENT_FEATURES } from "./clientFeatures.js";
+
+// Every axios request (this instance and the bare axios used by offlineAPI) announces transfer support.
+axios.defaults.headers.common[CLIENT_FEATURES_HEADER] = CLIENT_FEATURES;
 
 // Create axios instance with relative URL for proxy support
 const api = axios.create({
   baseURL: "/api",
+  headers: { [CLIENT_FEATURES_HEADER]: CLIENT_FEATURES },
 });
 
 // Refresh state management
@@ -206,6 +212,12 @@ export const categoryAPI = {
   delete: async (id) => {
     const response = await api.delete(`/categories/${id}`);
     // Clear cache when deleting category
+    cache.remove(cacheKeys.CATEGORIES);
+    return response;
+  },
+  // Body {parent_id: int|null}; 400 {code: CATEGORY_DEPTH | CATEGORY_SELF} on an invalid tree.
+  setParent: async (id, parentId) => {
+    const response = await api.put(`/categories/${id}/parent`, { parent_id: parentId });
     cache.remove(cacheKeys.CATEGORIES);
     return response;
   },
@@ -425,35 +437,12 @@ export const transactionAPI = {
   },
   importTransactions: async (transactions) => {
     const mappedTransactions = transactions
-      .filter((t) => t.date) // Filter out rows with empty date
       .map((t) => {
-        // Handle different date formats
-        let date;
-        if (t.date.includes("T")) {
-          // Format: 2025-07-31T10:11:59+02:00
-          date = new Date(t.date);
-        } else {
-          // Fallback for other formats if needed
-          date = new Date(t.date);
-        }
-
-        // Check for invalid date
-        if (isNaN(date.getTime())) {
-          console.error("Invalid date format:", t.date);
-          return null; // Skip this transaction
-        }
-
-        return {
-          date: date.toISOString().split("T")[0],
-          description: t.description,
-          amount: Math.abs(parseFloat(t.amount)),
-          type: t.type === "Withdrawal" ? "expense" : "income",
-          category: t.category,
-          source: t.source_name,
-          target: t.destination_name,
-        };
+        const row = mapFireflyRow(t);
+        if (!row && t.date) console.error("Invalid date format:", t.date);
+        return row;
       })
-      .filter(Boolean); // Remove null entries from invalid dates
+      .filter(Boolean);
 
     // Process transactions one by one with pacing and retries to avoid server-side rate limits (429).
     const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -748,4 +737,37 @@ export const goalAPI = {
   setCurrentAmount: (id, amount) =>
     api.put(`/goals/${id}/amount`, { amount }),
   getSummary: () => api.get("/goals/summary"),
+};
+
+// Accounts (sources with is_account) and net worth.
+export const accountAPI = {
+  getBalances: () => api.get("/transactions/balances"),
+  getNetWorth: (months = 12) => api.get("/accounts/net-worth", { params: { months } }),
+  // Body: any of is_account, account_type, include_in_net_worth, is_archived, sort_order,
+  // current_balance; 409 {code: SYNCED_BALANCE} for a bank-synced balance.
+  update: async (id, data) => {
+    const response = await api.put(`/sources/${id}/account`, data);
+    cache.remove(cacheKeys.SOURCES);
+    clearTransactionCaches();
+    return response;
+  },
+  reorder: async (ids) => {
+    const response = await api.put("/sources/order", { ids });
+    cache.remove(cacheKeys.SOURCES);
+    return response;
+  },
+};
+
+// Vendor rules (keyword -> category) and applying a rule to past transactions.
+export const merchantRuleAPI = {
+  getAll: () => api.get("/merchant-rules"),
+  upsert: (key, data) => api.put(`/merchant-rules/${encodeURIComponent(key)}`, data),
+  delete: (key) => api.delete(`/merchant-rules/${encodeURIComponent(key)}`),
+  preview: (key) => api.post(`/merchant-rules/${encodeURIComponent(key)}/preview`),
+  // At most 500 ids per call (bulkCategorySchema).
+  bulkCategory: async (ids, categoryId) => {
+    const response = await api.post("/transactions/bulk-category", { ids, category_id: categoryId });
+    clearTransactionCaches();
+    return response;
+  },
 };

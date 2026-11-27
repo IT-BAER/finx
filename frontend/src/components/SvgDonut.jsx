@@ -25,6 +25,7 @@ export default function SvgDonut({
   cutout = 0.6,
   className,
   style,
+  onSelect,
 }) {
   const [hover, setHover] = useState(-1);
   const arcs = donutArcs(values, { size, cutout });
@@ -64,6 +65,7 @@ export default function SvgDonut({
                 cursor: "pointer",
               }}
               onMouseEnter={() => setHover(a.index)}
+              onClick={onSelect ? () => onSelect(a.index) : undefined}
             />
           );
         })}

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import offlineAPI from "../services/offlineAPI";
+import { accountAPI } from "../services/api.jsx";
+import { balanceSeries } from "../utils/accountsView";
 import AnimatedAreaChart from "./AnimatedAreaChart.jsx";
 import ChartLegend from "./ChartLegend.jsx";
 import { useTranslation } from "../hooks/useTranslation";
@@ -93,102 +95,15 @@ export default function PerSourceBalanceTrend({
             bucketLabels.push(`${bs.getFullYear()}-${String(bs.getMonth() + 1).padStart(2, "0")}-01`);
           }
         }
-        const bucketCount = bucketStarts.length;
 
-        // Build maps
-        const bySrcExp = new Map(); // id -> number[buckets]
-        const bySrcInc = new Map(); // id -> number[buckets]
-
-        // name -> [ids] (include both name and displayName for robust matching)
-        const nameToIds = new Map();
-        (sources || []).forEach((s) => {
-          const names = new Set([
-            String(s.name || "").trim().toLowerCase(),
-            String(s.displayName || "").trim().toLowerCase(),
-          ].filter(Boolean));
-          for (const nm of names) {
-            if (!nameToIds.has(nm)) nameToIds.set(nm, []);
-            nameToIds.get(nm).push(String(s.id));
-          }
-        });
+        // Balance per account at each bucket end: openingBalance + accountDelta (transfers included).
+        const balRes = await accountAPI.getBalances();
+        const accounts = (balRes.data?.balances || []).filter((a) => !a.isArchived || shouldFilter);
         const selectedSet = new Set((selectedSources || []).map((x) => String(x)));
-
-        // Helper function to get source ID from transaction
-        const getSourceIdFromTx = (tx) => {
-          let sid = null;
-          const type = String(tx.type).toLowerCase();
-          if (type === 'expense') {
-            sid = tx.source_id != null ? String(tx.source_id) : null;
-          } else if (type === 'income') {
-            const tryNames = [tx.target_name, tx.target, tx.source_name]
-              .map((v) => String(v || '').trim().toLowerCase())
-              .filter(Boolean);
-            for (const nm of tryNames) {
-              const ids = nameToIds.get(nm) || [];
-              if (ids.length > 0) {
-                sid = shouldFilter ? (ids.find((id) => selectedSet.has(id)) || ids[0]) : ids[0];
-                break;
-              }
-            }
-            // As a last resort, if the record carries a source_id, accept it
-            if (!sid && tx.source_id != null) sid = String(tx.source_id);
-          }
-          return sid;
-        };
-
-        // Calculate initial balance from transactions BEFORE the selected date range
-        const initialBalanceBySource = new Map(); // id -> initial balance
-        (all || []).forEach((tx) => {
-          const d = toDate(tx.date);
-          if (d < start) {
-            const sid = getSourceIdFromTx(tx);
-            if (!sid) return;
-            
-            if (!initialBalanceBySource.has(sid)) initialBalanceBySource.set(sid, 0);
-            const amt = Number(tx.amount || 0);
-            const type = String(tx.type).toLowerCase();
-            if (type === 'income') {
-              initialBalanceBySource.set(sid, initialBalanceBySource.get(sid) + amt);
-            } else if (type === 'expense') {
-              initialBalanceBySource.set(sid, initialBalanceBySource.get(sid) - amt);
-            }
-          }
-        });
-
-        const inRange = (all || []).filter((tx) => {
-          const d = toDate(tx.date);
-          return d >= start && d <= end;
-        });
-
-        inRange.forEach((tx) => {
-          const d = toDate(tx.date);
-          let idx = -1;
-          for (let i = 0; i < bucketCount; i++) { if (d >= bucketStarts[i] && d <= bucketEnds[i]) { idx = i; break; } }
-          if (idx < 0) return;
-
-          // Use helper function to determine source id
-          const sid = getSourceIdFromTx(tx);
-          if (!sid) return;
-
-          if (String(tx.type).toLowerCase() === 'expense') {
-            if (!bySrcExp.has(sid)) bySrcExp.set(sid, new Array(bucketCount).fill(0));
-            bySrcExp.get(sid)[idx] += Number(tx.amount || 0);
-          } else {
-            if (!bySrcInc.has(sid)) bySrcInc.set(sid, new Array(bucketCount).fill(0));
-            bySrcInc.get(sid)[idx] += Number(tx.amount || 0);
-          }
-        });
-
-        // Totals order
-        const sourceTotals = [];
-        const allIds = new Set([...bySrcExp.keys(), ...bySrcInc.keys()]);
-        allIds.forEach((id) => {
-          const e = bySrcExp.get(id) || new Array(bucketCount).fill(0);
-          const inc = bySrcInc.get(id) || new Array(bucketCount).fill(0);
-          const total = e.reduce((a,b)=>a+b,0) + inc.reduce((a,b)=>a+b,0);
-          sourceTotals.push({ id, total });
-        });
-        sourceTotals.sort((a,b)=> b.total - a.total);
+        const pool = shouldFilter ? accounts.filter((a) => selectedSet.has(String(a.id))) : accounts;
+        const seriesById = balanceSeries(all, pool, bucketEnds, { skipIncome: incomeTrackingDisabled });
+        const lastAbs = (s) => Math.abs(s.series[s.series.length - 1] || 0);
+        const ranked = [...seriesById].sort((a, b) => lastAbs(b) - lastAbs(a));
 
         const palette = [
           "rgba(96, 165, 250, 1)",
@@ -203,70 +118,22 @@ export default function PerSourceBalanceTrend({
           "rgba(234, 179, 8, 1)",
         ];
 
-        const idToLabel = (id) => {
-          const sObj = (sources || []).find((s) => String(s.id) === String(id));
-          return sObj ? (sObj.displayName || sObj.name || `Source ${id}`) : `Source ${id}`;
-        };
+        const shown = shouldFilter ? ranked : ranked.slice(0, 5);
+        const datasets = shown.map((s, i) => ({
+          label: s.name,
+          data: s.series,
+          borderColor: palette[i % palette.length],
+          backgroundColor: palette[i % palette.length].replace(", 1)", ", 0.12)"),
+          borderWidth: 2,
+          tension: 0.35,
+          pointRadius: 0,
+        }));
 
-        const datasets = [];
-        const idsToShow = shouldFilter ? sourceTotals.map((x) => x.id) : sourceTotals.slice(0, 5).map((x) => x.id);
-        idsToShow.forEach((id, i) => {
-          const e = (bySrcExp.get(id) || new Array(bucketCount).fill(0)).slice();
-          const inc = (bySrcInc.get(id) || new Array(bucketCount).fill(0)).slice();
-          // Get initial balance from transactions before the selected date range
-          const initialBalance = initialBalanceBySource.get(id) || 0;
-          let series = new Array(bucketCount).fill(0);
-          if (incomeTrackingDisabled) {
-            for (let k = 1; k < e.length; k++) e[k] += e[k - 1];
-            // Start from initial balance (negative since we're tracking expenses)
-            series = e.map((v) => initialBalance - v);
-          } else {
-            const net = e.map((v, idx) => (inc[idx] || 0) - v);
-            // Add initial balance to the first bucket, then accumulate
-            net[0] += initialBalance;
-            for (let k = 1; k < net.length; k++) net[k] += net[k - 1];
-            series = net;
-          }
-          datasets.push({
-            label: idToLabel(id),
-            data: series,
-            borderColor: palette[i % palette.length],
-            backgroundColor: palette[i % palette.length].replace(", 1)", ", 0.12)"),
-            borderWidth: 2,
-            tension: 0.35,
-            pointRadius: 0,
-          });
-        });
-
-        if (!shouldFilter && sourceTotals.length > 5) {
-          const restIds = sourceTotals.slice(5).map((x) => x.id);
-          const aggE = new Array(bucketCount).fill(0);
-          const aggI = new Array(bucketCount).fill(0);
-          // Calculate combined initial balance for "other" sources
-          let aggInitialBalance = 0;
-          restIds.forEach((id) => {
-            const e = bySrcExp.get(id) || [];
-            const inc = bySrcInc.get(id) || [];
-            for (let i = 0; i < bucketCount; i++) {
-              aggE[i] += Number(e[i] || 0);
-              aggI[i] += Number(inc[i] || 0);
-            }
-            aggInitialBalance += initialBalanceBySource.get(id) || 0;
-          });
-          let series = new Array(bucketCount).fill(0);
-          if (incomeTrackingDisabled) {
-            for (let k = 1; k < aggE.length; k++) aggE[k] += aggE[k - 1];
-            series = aggE.map((v) => aggInitialBalance - v);
-          } else {
-            const net = aggE.map((v, idx) => (aggI[idx] || 0) - v);
-            // Add aggregated initial balance to the first bucket
-            net[0] += aggInitialBalance;
-            for (let k = 1; k < net.length; k++) net[k] += net[k - 1];
-            series = net;
-          }
+        if (!shouldFilter && ranked.length > 5) {
+          const rest = ranked.slice(5);
           datasets.push({
             label: t("other"),
-            data: series,
+            data: bucketEnds.map((_, i) => rest.reduce((sum, s) => sum + (s.series[i] || 0), 0)),
             borderColor: "rgba(107, 114, 128, 1)",
             backgroundColor: "rgba(107, 114, 128, 0.12)",
             borderWidth: 2,

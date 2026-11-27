@@ -31,7 +31,7 @@ export interface AuthState {
 // Transaction Types
 // ============================================================================
 
-export type TransactionType = 'income' | 'expense';
+export type TransactionType = 'income' | 'expense' | 'transfer';
 
 export interface Transaction {
   id: number;
@@ -44,6 +44,7 @@ export interface Transaction {
   description: string | null;
   date: string; // ISO date string (YYYY-MM-DD)
   is_sample: boolean;
+  exclude_from_reports?: boolean;
   recurring_transaction_id: number | null;
   
   // Joined fields

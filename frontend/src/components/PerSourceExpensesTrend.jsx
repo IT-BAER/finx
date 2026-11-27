@@ -4,6 +4,7 @@ import AnimatedAreaChart from "./AnimatedAreaChart.jsx";
 import ChartLegend from "./ChartLegend.jsx";
 import { useTranslation } from "../hooks/useTranslation";
 import { getLocaleString } from "../utils/locale";
+import { countsAsExpense } from "../utils/txnInclusion";
 
 function toDate(value) {
   if (typeof value === "string" && /\d{4}-\d{2}-\d{2}/.test(value)) {
@@ -94,7 +95,7 @@ export default function PerSourceExpensesTrend({
         const bucketCount = bucketStarts.length;
 
         // Filter transactions in range and type expense
-        let expenses = (all || []).filter((tx) => tx && String(tx.type).toLowerCase() === "expense");
+        let expenses = (all || []).filter(countsAsExpense);
         expenses = expenses.filter((tx) => {
           const d = new Date(tx.date);
           return d >= start && d <= end;

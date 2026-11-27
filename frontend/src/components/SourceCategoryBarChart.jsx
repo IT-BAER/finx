@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { countsAsExpense } from "../utils/txnInclusion";
 import offlineAPI from "../services/offlineAPI";
 import AnimatedBarChart from "./AnimatedBarChart.jsx";
 import { useTranslation } from "../hooks/useTranslation";
@@ -38,7 +39,7 @@ export default function SourceCategoryBarChart({ selectedSources, sources }) {
       const categoryTotals = new Map(); // category -> total amount
       
       filtered.forEach((tx) => {
-        if (tx.type !== "expense") return;
+        if (!countsAsExpense(tx)) return;
         const cat = tx.category_name || tx.category || "Uncategorized";
         
         // Use display name if available, otherwise fall back to source_name
