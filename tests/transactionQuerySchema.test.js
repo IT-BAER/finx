@@ -25,3 +25,18 @@ test("getTransactionsQuerySchema treats category_id as optional", () => {
   assert.equal(r.success, true);
   assert.equal(r.data.category_id, undefined);
 });
+
+test("getTransactionsQuerySchema accepts the excluded filter values", () => {
+  for (const v of ["show", "hide", "only"]) {
+    const r = getTransactionsQuerySchema.safeParse({ excluded: v });
+    assert.equal(r.success, true);
+    assert.equal(r.data.excluded, v);
+  }
+  assert.equal(getTransactionsQuerySchema.safeParse({ excluded: "all" }).success, false);
+});
+
+test("getTransactionsQuerySchema accepts type=transfer", () => {
+  const r = getTransactionsQuerySchema.safeParse({ type: "transfer" });
+  assert.equal(r.success, true);
+  assert.equal(r.data.type, "transfer");
+});

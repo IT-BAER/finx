@@ -9,6 +9,12 @@ const { createMirror, syncMirrorOnUpdate, deleteMirror } = require("../utils/tra
 const { parseSourceIds, buildSourceFilterClause } = require("../utils/sourceFilter");
 const { buildBalancesQuery, rowToBalance, sumTotal } = require("../utils/accountBalance");
 const { buildTransactionOrderBy } = require("../utils/transactionSort");
+const { incomePred, expensePred } = require("../utils/txnInclusion");
+const { hidesTransfers, transferVisibilityClause } = require("../middleware/clientFeatures");
+const { isTransfer, validateTransfer, transferWriteConflict, reportFields, accountSides } = require("../utils/transferRules");
+const { ensureAccount } = require("../utils/ensureAccount");
+
+const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
 // Create transaction
 const createTransaction = async (req, res) => {
@@ -23,6 +29,7 @@ const createTransaction = async (req, res) => {
       description,
       date,
       _tempId,
+      exclude_from_reports,
       ...rest
     } = req.body;
 
@@ -31,11 +38,18 @@ const createTransaction = async (req, res) => {
       return res.status(400).json({ message: "Amount and type are required" });
     }
 
+    const conflict = transferWriteConflict({ hidesTransfers: hidesTransfers(req), storedType: null, newType: type });
+    if (conflict) return sendRuleError(res, conflict);
+    const transferError = validateTransfer({ type, source, target });
+    if (transferError) return sendRuleError(res, transferError);
+    const sides = accountSides(type);
+
     // Normalize incoming strings
     const norm = (s) => (s == null ? null : String(s).trim());
     const normLower = (s) => (s == null ? null : String(s).trim().toLowerCase());
 
-    const inCategory = norm(category);
+    // A transfer never carries a category, so none is looked up or created for it.
+    const inCategory = isTransfer(type) ? null : norm(category);
     const inSource = norm(source);
     const inTarget = norm(target);
 
@@ -63,7 +77,7 @@ const createTransaction = async (req, res) => {
         console.error("Category handling error:", err);
         return res.status(500).json({ message: "Failed to process category" });
       }
-    } else if (category_id != null) {
+    } else if (category_id != null && !isTransfer(type)) {
       // Native clients send the category as a numeric id (names are display-only).
       // Accept the id directly when it refers to an existing category.
       const idNum = Number(category_id);
@@ -83,7 +97,10 @@ const createTransaction = async (req, res) => {
     let source_id = null;
     let target_id = null;
 
-    if (inSource) {
+    if (inSource && sides.source) {
+      // The from-side of an expense or transfer is an own account (promoted, never demoted).
+      source_id = await ensureAccount(req.user.id, inSource, db);
+    } else if (inSource) {
       // Try to find existing source
       const sourceResult = await db.query(
         "SELECT id FROM sources WHERE user_id = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1",
@@ -119,9 +136,16 @@ const createTransaction = async (req, res) => {
         );
         target_id = newTarget.rows[0].id;
       }
+      // The to-side of an income or transfer is an own account: keep a same-named sources row.
+      if (sides.target) await ensureAccount(req.user.id, inTarget, db);
     }
 
     const transactionType = type === "Withdrawal" ? "expense" : type;
+    const stored = reportFields({
+      type: transactionType,
+      categoryId,
+      excludeFromReports: exclude_from_reports === true,
+    });
 
     // Duplicate detection: same user, date, amount, type, description (case-insensitive), category name, source name, target name
     const dupQuery = `
@@ -163,13 +187,16 @@ const createTransaction = async (req, res) => {
 
     const transaction = await Transaction.create(
       req.user.id,
-      categoryId,
+      stored.categoryId,
       source_id,
       target_id,
       amount,
       transactionType,
       description,
       date || new Date(),
+      null,
+      null,
+      stored.excludeFromReports,
     );
 
     res.status(201).json({
@@ -243,7 +270,7 @@ const createTransaction = async (req, res) => {
 const getTransactions = async (req, res) => {
   try {
     // Optional filter to view as a specific accessible user
-    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, source_ids, sort, order } = req.query;
+    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, source_ids, sort, order, excluded } = req.query;
     const sourceIds = parseSourceIds(source_ids);
     const validAsUserId = await validateAsUserId(req.user.id, asUserId, "all");
 
@@ -259,6 +286,8 @@ const getTransactions = async (req, res) => {
       const allTransactions = await Transaction.findByUserIdWithSharing(
         validAsUserId,
         req.user.id,
+        100,
+        { hideTransfers: hidesTransfers(req) },
       );
       const total = allTransactions.length;
       const transactions = allTransactions.slice(offsetNum, offsetNum + limitNum);
@@ -325,6 +354,9 @@ const getTransactions = async (req, res) => {
         paramIndex++;
       }
     }
+    if (excluded === "hide") searchCondition += " AND t.exclude_from_reports = FALSE";
+    else if (excluded === "only") searchCondition += " AND t.exclude_from_reports = TRUE";
+    searchCondition += transferVisibilityClause(req, "t");
 
     // Source filter: match the selected accounts on either the source (expense) or target
     // (income) side, so a filtered account shows both its incomes and expenses.
@@ -510,8 +542,8 @@ const getTransactions = async (req, res) => {
       const aggQuery = `
         SELECT
           COUNT(*) AS total,
-          COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
-          COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS expenses
+          COALESCE(SUM(CASE WHEN ${incomePred("t")} THEN t.amount ELSE 0 END), 0) AS income,
+          COALESCE(SUM(CASE WHEN ${expensePred("t")} THEN t.amount ELSE 0 END), 0) AS expenses
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN sources s ON t.source_id = s.id
@@ -546,7 +578,7 @@ const getTransactionById = async (req, res) => {
     const { id } = req.params;
     const transaction = await Transaction.findById(id);
 
-    if (!transaction) {
+    if (!transaction || (isTransfer(transaction.type) && hidesTransfers(req))) {
       return res.status(404).json({ message: "Transaction not found" });
     }
 
@@ -602,13 +634,13 @@ const updateTransaction = async (req, res) => {
       type,
       description,
       date,
+      exclude_from_reports,
     } = req.body;
 
     // Normalize incoming strings
     const norm = (s) => (s == null ? null : String(s).trim());
     const normLower = (s) => (s == null ? null : String(s).trim().toLowerCase());
 
-    const inCategory = norm(category);
     const inSource = norm(source);
     const inTarget = norm(target);
 
@@ -653,6 +685,20 @@ const updateTransaction = async (req, res) => {
       }
     }
 
+    const conflict = transferWriteConflict({
+      hidesTransfers: hidesTransfers(req),
+      storedType: transaction.type,
+      newType: type,
+    });
+    if (conflict) return sendRuleError(res, conflict);
+    const nextType = type || transaction.type;
+    const nextSourceName = source !== undefined ? inSource : transaction.source_name;
+    const nextTargetName = target !== undefined ? inTarget : transaction.target_name;
+    const transferError = validateTransfer({ type: nextType, source: nextSourceName, target: nextTargetName });
+    if (transferError) return sendRuleError(res, transferError);
+    const sides = accountSides(nextType);
+    const inCategory = isTransfer(nextType) ? null : norm(category);
+
     // Handle category
     // Use explicit undefined check so a client can clear category by sending `category_id: null`
     let categoryId = transaction.category_id;
@@ -681,7 +727,7 @@ const updateTransaction = async (req, res) => {
     // Validate category by existence (categories are global by name/id here — mirrors
     // createTransaction). A shared transaction may carry a category owned by the other
     // party, so do NOT enforce per-owner ownership or the edit 404s.
-    if (categoryId && !category) {
+    if (categoryId && !category && !isTransfer(nextType)) {
       const byId = await db.query(
         "SELECT id FROM categories WHERE id = $1 LIMIT 1",
         [categoryId],
@@ -768,15 +814,27 @@ const updateTransaction = async (req, res) => {
       }
     }
 
+    // Own-account sides of the resulting row are promoted to accounts (owner's sources).
+    if (sides.source) await ensureAccount(ownerId, nextSourceName, db);
+    if (sides.target) await ensureAccount(ownerId, nextTargetName, db);
+
+    // exclude_from_reports changes only when the key was sent; null keeps the stored flag.
+    const stored = reportFields({
+      type: nextType,
+      categoryId,
+      excludeFromReports: typeof exclude_from_reports === "boolean" ? exclude_from_reports : null,
+    });
+
     const updatedTransaction = await Transaction.update(
       id,
-      categoryId,
+      stored.categoryId,
       source_id,
       target_id,
       amount || transaction.amount,
-      type || transaction.type,
+      nextType,
       description || transaction.description,
       date || transaction.date,
+      stored.excludeFromReports,
     );
 
     if (process.env.DEBUG === "true") {
@@ -1003,9 +1061,12 @@ const getDashboardData = async (req, res) => {
 
     // Cache key based on user, date range, and view mode (plus the source filter, so a
     // filtered dashboard never serves cached unfiltered totals or vice versa).
+    // The recent list differs for clients that cannot see transfers, so they get their own entry.
+    const hideTransfers = hidesTransfers(req);
     const viewMode =
       (timeRange || "monthly") +
-      (sourceIds.length ? `:src=${sourceIds.join(",")}` : "");
+      (sourceIds.length ? `:src=${sourceIds.join(",")}` : "") +
+      (hideTransfers ? ":notransfer" : "");
     const cacheKey = cache.dashboardKey(req.user.id, startDateStr, endDateStr, viewMode);
 
     // Try cache first
@@ -1058,6 +1119,7 @@ const getDashboardData = async (req, res) => {
         endDateStr,
         5,
         incomeDisabled,
+        hideTransfers,
       );
       recentTransactions = recentTransactions.concat(rec);
 
@@ -1193,6 +1255,7 @@ const getAccountBalances = async (req, res) => {
  * Get net worth data (all-time income - expenses with monthly trend)
  * Used for the Net Worth dashboard card
  */
+// Deprecated: income-minus-expense "net worth" kept for old web bundles; accounts use /api/accounts/net-worth.
 const getNetWorth = async (req, res) => {
   try {
     const { asUserId } = req.query;
@@ -1206,8 +1269,8 @@ const getNetWorth = async (req, res) => {
     // Get all-time totals
     const allTimeTotals = await db.query(
       `SELECT 
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as total_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as total_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as total_expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])`,
       [userIds]
@@ -1225,8 +1288,8 @@ const getNetWorth = async (req, res) => {
     const monthlyTrend = await db.query(
       `SELECT 
         TO_CHAR(date, 'YYYY-MM') as month,
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])
         AND date >= $2::date
@@ -1241,8 +1304,8 @@ const getNetWorth = async (req, res) => {
     // First get all transactions before the 6-month window to establish baseline
     const baselineTotals = await db.query(
       `SELECT 
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as total_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as total_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as total_expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])
         AND date < $2::date`,
@@ -1346,8 +1409,8 @@ const getSafeToSpend = async (req, res) => {
     // 1. Get current month income and expenses
     const summaryResult = await db.query(
       `SELECT
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS monthly_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS monthly_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) AS monthly_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) AS monthly_expenses
       FROM transactions
       WHERE user_id = $1 AND date >= $2 AND date <= $3`,
       [userId, monthStartStr, monthEndStr]
@@ -1364,6 +1427,8 @@ const getSafeToSpend = async (req, res) => {
     yesterday.setHours(0, 0, 0, 0);
 
     for (const rt of recurringTransactions) {
+      // Transfers neither earn nor spend; only income/expense rules count.
+      if (rt.type !== "expense" && rt.type !== "income") continue;
       // Find all occurrences between now and end of month
       let checkDate = new Date(yesterday);
       while (true) {
@@ -1373,7 +1438,7 @@ const getSafeToSpend = async (req, res) => {
           const amount = parseFloat(rt.amount);
           if (rt.type === 'expense') {
             upcomingRecurringExpenses += amount;
-          } else {
+          } else if (rt.type === 'income') {
             upcomingRecurringIncome += amount;
           }
           upcomingItems.push({
@@ -1444,8 +1509,8 @@ const getSpendingPace = async (req, res) => {
 
     const result = await db.query(
       `SELECT
-        COALESCE(SUM(CASE WHEN date >= $2 AND date <= $3 AND type = 'expense' THEN amount ELSE 0 END), 0) AS current_spent,
-        COALESCE(SUM(CASE WHEN date >= $4 AND date <= $5 AND type = 'expense' THEN amount ELSE 0 END), 0) AS prev_spent
+        COALESCE(SUM(CASE WHEN date >= $2 AND date <= $3 AND ${expensePred("")} THEN amount ELSE 0 END), 0) AS current_spent,
+        COALESCE(SUM(CASE WHEN date >= $4 AND date <= $5 AND ${expensePred("")} THEN amount ELSE 0 END), 0) AS prev_spent
       FROM transactions WHERE user_id = $1`,
       [userId, currentMonthStart, today, prevMonthStart, prevMonthEndStr]
     );

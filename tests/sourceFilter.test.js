@@ -37,9 +37,9 @@ test("buildSourceFilterClause matches expense source side by id", () => {
   assert.match(r.clause, /t\.source_id = ANY\(\$3::int\[\]\)/);
 });
 
-test("buildSourceFilterClause matches income via target name resolved per owner", () => {
+test("buildSourceFilterClause matches income and transfer via target name resolved per owner", () => {
   const r = buildSourceFilterClause([42, 7], 3);
-  assert.match(r.clause, /LOWER\(t\.type\) = 'income'/);
+  assert.match(r.clause, /LOWER\(t\.type\) IN \('income', 'transfer'\)/);
   assert.match(r.clause, /t\.target_id IN \(/);
   assert.match(r.clause, /JOIN sources s2 ON s2\.user_id = tg2\.user_id/);
   assert.match(r.clause, /LOWER\(TRIM\(s2\.name\)\) = LOWER\(TRIM\(tg2\.name\)\)/);
@@ -55,6 +55,6 @@ test("buildSourceFilterClause binds the id array once and advances the index", (
 test("buildSourceFilterClause supports an unaliased table", () => {
   const r = buildSourceFilterClause([1], 2, "");
   assert.match(r.clause, /(^|\s)source_id = ANY\(\$2::int\[\]\)/);
-  assert.match(r.clause, /LOWER\(type\) = 'income'/);
+  assert.match(r.clause, /LOWER\(type\) IN \('income', 'transfer'\)/);
   assert.ok(!/t\.source_id/.test(r.clause), "should not prefix with t.");
 });

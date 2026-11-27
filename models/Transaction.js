@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { buildSourceFilterClause } = require("../utils/sourceFilter");
+const { incomePred, expensePred, signedNetExpr } = require("../utils/txnInclusion");
 
 class Transaction {
   constructor(data) {
@@ -17,6 +18,7 @@ class Transaction {
     this.category_name = data.category_name; // For dashboard queries
     this.recurring_transaction_id = data.recurring_transaction_id; // For linking to recurring rules
     this.mirrored_from_transaction_id = data.mirrored_from_transaction_id || null; // Cross-user mirror origin
+    this.exclude_from_reports = data.exclude_from_reports === true;
   }
 
   // Create a new transaction
@@ -31,10 +33,11 @@ class Transaction {
     date,
     recurring_transaction_id = null,
     mirrored_from_transaction_id = null,
+    exclude_from_reports = false,
   ) {
     const query = `
-      INSERT INTO transactions (user_id, category_id, source_id, target_id, amount, type, description, date, recurring_transaction_id, mirrored_from_transaction_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      INSERT INTO transactions (user_id, category_id, source_id, target_id, amount, type, description, date, recurring_transaction_id, mirrored_from_transaction_id, exclude_from_reports)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       RETURNING *;
     `;
     const values = [
@@ -48,6 +51,7 @@ class Transaction {
       date,
       recurring_transaction_id,
       mirrored_from_transaction_id,
+      exclude_from_reports === true,
     ];
     const result = await db.query(query, values);
     return new Transaction(result.rows[0]);
@@ -149,7 +153,7 @@ class Transaction {
     return new Transaction(result.rows[0]);
   }
 
-  // Update transaction
+  // Update transaction; exclude_from_reports null/undefined keeps the stored flag
   static async update(
     id,
     category_id,
@@ -159,10 +163,12 @@ class Transaction {
     type,
     description,
     date,
+    exclude_from_reports = null,
   ) {
     const query = `
       UPDATE transactions
-      SET category_id = $1, source_id = $2, target_id = $3, amount = $4, type = $5, description = $6, date = $7
+      SET category_id = $1, source_id = $2, target_id = $3, amount = $4, type = $5, description = $6, date = $7,
+          exclude_from_reports = COALESCE($9::boolean, exclude_from_reports)
       WHERE id = $8
       RETURNING *;
     `;
@@ -175,6 +181,7 @@ class Transaction {
       description,
       date,
       id,
+      typeof exclude_from_reports === "boolean" ? exclude_from_reports : null,
     ];
     const result = await db.query(query, values);
     if (result.rows.length === 0) return null;
@@ -204,19 +211,18 @@ class Transaction {
       query = `
         SELECT
           0 as total_income,
-          COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses,
-          -COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as balance
+          COALESCE(SUM(amount), 0) as total_expenses,
+          -COALESCE(SUM(amount), 0) as balance
         FROM transactions
-        WHERE user_id = $1 AND type = 'expense'
+        WHERE user_id = $1 AND ${expensePred("")}
       `;
     } else {
       // Normal query with income and expenses
       query = `
         SELECT
-          COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as total_income,
-          COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses,
-          COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) -
-          COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as balance
+          COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as total_income,
+          COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as total_expenses,
+          COALESCE(SUM(${signedNetExpr("")}), 0) as balance
         FROM transactions
         WHERE user_id = $1
       `;
@@ -248,6 +254,7 @@ class Transaction {
     endDate = null,
     limit = 5,
     isIncomeTrackingDisabled = false,
+    hideTransfers = false,
   ) {
     let query = `
       SELECT t.*, c.name as category_name, s.name as source_name, tg.name as target_name
@@ -261,7 +268,10 @@ class Transaction {
     const values = [user_id];
 
     if (isIncomeTrackingDisabled) {
-      query += ` AND t.type = 'expense'`;
+      query += ` AND t.type <> 'income'`;
+    }
+    if (hideTransfers) {
+      query += ` AND t.type <> 'transfer'`;
     }
 
     if (startDate && endDate) {
@@ -290,7 +300,7 @@ class Transaction {
         SUM(t.amount) as total
       FROM transactions t
       LEFT JOIN categories c ON t.category_id = c.id
-      WHERE t.user_id = $1 AND t.type = 'expense'
+      WHERE t.user_id = $1 AND ${expensePred("t")}
     `;
 
     const values = [user_id];
@@ -330,7 +340,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense'
+          AND ${expensePred("t")}
         GROUP BY ds.date
         ORDER BY ds.date;
       `;
@@ -351,7 +361,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense'
+          AND ${expensePred("t")}
         GROUP BY ds.date
         ORDER BY ds.date;
       `;
@@ -378,7 +388,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense';
+          AND ${expensePred("t")};
       `;
       values.push(startDate, endDate);
     } else {
@@ -397,7 +407,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense';
+          AND ${expensePred("t")};
       `;
     }
 
@@ -422,7 +432,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense'
+          AND ${expensePred("t")}
         GROUP BY ds.date
         ORDER BY ds.date;
       `;
@@ -443,7 +453,7 @@ class Transaction {
         FROM date_series ds
         LEFT JOIN transactions t ON ds.date = t.date
           AND t.user_id = $1
-          AND t.type = 'expense'
+          AND ${expensePred("t")}
         GROUP BY ds.date
         ORDER BY ds.date;
       `;
@@ -465,7 +475,7 @@ class Transaction {
           date,
           SUM(amount) as total
         FROM transactions
-        WHERE user_id = $1 AND type = 'income'
+        WHERE user_id = $1 AND ${incomePred("")}
           AND date >= $2 AND date <= $3
         GROUP BY date
         ORDER BY date;
@@ -478,7 +488,7 @@ class Transaction {
           date,
           SUM(amount) as total
         FROM transactions
-        WHERE user_id = $1 AND type = 'income'
+        WHERE user_id = $1 AND ${incomePred("")}
           AND date >= CURRENT_DATE - INTERVAL '6 days'
           AND date <= CURRENT_DATE
         GROUP BY date
@@ -495,6 +505,7 @@ class Transaction {
     user_id,
     shared_with_user_id = null,
     limit = 100,
+    { hideTransfers = false } = {},
   ) {
     // Keep SQL simple for visibility, then post-process to compute can_edit including source_filter and robust writable levels
     let query = `
@@ -519,6 +530,9 @@ class Transaction {
           AND sp.shared_with_user_id = $2
       )`;
       values.push(shared_with_user_id);
+    }
+    if (hideTransfers) {
+      query += ` AND t.type <> 'transfer'`;
     }
     query += `
       ORDER BY t.date DESC, t.id DESC

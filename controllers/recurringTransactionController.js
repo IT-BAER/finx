@@ -2,6 +2,10 @@ const RecurringTransaction = require("../models/RecurringTransaction");
 const { skipMissedOccurrences } = require("../services/recurringProcessor");
 const { getSharingPermissionMeta, getUsersSharedWithOwner, getAccessibleUserIds } = require("../utils/access");
 const logger = require("../utils/logger");
+const { hidesTransfers } = require("../middleware/clientFeatures");
+const { isTransfer, validateTransfer, transferWriteConflict } = require("../utils/transferRules");
+
+const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
 // Helpers
 function toYMD(date) {
@@ -84,9 +88,13 @@ const createRecurringTransaction = async (req, res) => {
     if (!Number.isFinite(normalizedAmountNum)) {
       return res.status(400).json({ message: "Amount is required" });
     }
-    if (safeType !== "income" && safeType !== "expense") {
-      return res.status(400).json({ message: "Type must be 'income' or 'expense'" });
+    if (safeType !== "income" && safeType !== "expense" && safeType !== "transfer") {
+      return res.status(400).json({ message: "Type must be 'income', 'expense' or 'transfer'" });
     }
+    const conflict = transferWriteConflict({ hidesTransfers: hidesTransfers(req), storedType: null, newType: safeType });
+    if (conflict) return sendRuleError(res, conflict);
+    const transferError = validateTransfer({ type: safeType, source, target });
+    if (transferError) return sendRuleError(res, transferError);
 
     // Title is optional in the UI; synthesize a reasonable fallback
     let titleFinal = String(title || "").trim();
@@ -95,11 +103,12 @@ const createRecurringTransaction = async (req, res) => {
       const catName = String(category || "").trim();
       if (desc) titleFinal = desc;
       else if (catName) titleFinal = catName;
-      else titleFinal = `${safeType === "income" ? "Recurring income" : "Recurring expense"}`;
+      else titleFinal = safeType === "income" ? "Recurring income" : safeType === "transfer" ? "Recurring transfer" : "Recurring expense";
     }
 
     // Optional ID fields
-    const catId = category_id != null && category_id !== ""
+    // A transfer rule never carries a category.
+    const catId = category_id != null && category_id !== "" && !isTransfer(safeType)
       ? parseInt(category_id, 10)
       : null;
     const maxOccInt = parseInt(max_occurrences, 10);
@@ -281,7 +290,8 @@ const createRecurringTransaction = async (req, res) => {
 // Get all recurring transactions for the current user
 const getAllRecurringTransactions = async (req, res) => {
   try {
-    const recurringTransactions = await RecurringTransaction.findAllByUserId(req.user.id);
+    const all = await RecurringTransaction.findAllByUserId(req.user.id);
+    const recurringTransactions = hidesTransfers(req) ? all.filter((r) => !isTransfer(r.type)) : all;
     res.json({
       success: true,
       recurringTransactions,
@@ -298,7 +308,7 @@ const getRecurringTransactionById = async (req, res) => {
     const { id } = req.params;
     // Load regardless of owner; enforce permissions below
     const recurringTransaction = await RecurringTransaction.findById(id);
-    if (!recurringTransaction) {
+    if (!recurringTransaction || (isTransfer(recurringTransaction.type) && hidesTransfers(req))) {
       return res
         .status(404)
         .json({ message: "Recurring transaction not found" });
@@ -384,6 +394,13 @@ const updateRecurringTransaction = async (req, res) => {
       }
     }
 
+    const conflict = transferWriteConflict({
+      hidesTransfers: hidesTransfers(req),
+      storedType: recurringTransaction.type,
+      newType: typeof updatesRaw.type === "string" ? updatesRaw.type : undefined,
+    });
+    if (conflict) return sendRuleError(res, conflict);
+
     // Normalize updates to avoid passing empty strings to DATE columns
     const normalized = { ...updatesRaw };
     delete normalized.occurrences_created; // server-owned; only the resume branch below sets it
@@ -411,7 +428,7 @@ const updateRecurringTransaction = async (req, res) => {
     }
     if (Object.prototype.hasOwnProperty.call(updatesRaw, "type")) {
       const t = String(updatesRaw.type || "").toLowerCase().trim();
-      if (t === "income" || t === "expense") normalized.type = t;
+      if (t === "income" || t === "expense" || t === "transfer") normalized.type = t;
       else delete normalized.type;
     }
     if (Object.prototype.hasOwnProperty.call(updatesRaw, "recurrence_type")) {
@@ -455,6 +472,18 @@ const updateRecurringTransaction = async (req, res) => {
       } else {
         normalized.category_id = null;
       }
+    }
+
+    const has = (k) => Object.prototype.hasOwnProperty.call(normalized, k);
+    const nextType = has("type") ? normalized.type : recurringTransaction.type;
+    if (isTransfer(nextType)) {
+      const transferError = validateTransfer({
+        type: nextType,
+        source: has("source") ? normalized.source : recurringTransaction.source,
+        target: has("target") ? normalized.target : recurringTransaction.target,
+      });
+      if (transferError) return sendRuleError(res, transferError);
+      normalized.category_id = null;
     }
 
     // Authorized: perform unscoped update by id (owner remains unchanged)
@@ -653,6 +682,7 @@ const getUpcomingBills = async (req, res) => {
     
     for (const rt of recurringTransactions) {
       if (rt.is_active === false) continue;
+      if (isTransfer(rt.type) && hidesTransfers(req)) continue;
       const nextOccurrence = calculateNextOccurrence(rt, new Date(now.getTime() - 24 * 60 * 60 * 1000)); // From yesterday to include today
       
       if (nextOccurrence && nextOccurrence >= now && nextOccurrence <= endWindow) {

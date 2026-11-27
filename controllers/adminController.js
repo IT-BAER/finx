@@ -317,6 +317,21 @@ async function mergeCategory(req, res) {
       `UPDATE transactions SET category_id = $1 WHERE category_id = $2`,
       [into_category_id, id],
     );
+    // Drop links that would become self-links, remap the rest, then clear leftovers of the merged id.
+    await db.query(
+      `DELETE FROM category_parents WHERE (category_id = $1 AND parent_id = $2) OR (category_id = $2 AND parent_id = $1)`,
+      [id, into_category_id],
+    );
+    await db.query(
+      `UPDATE category_parents SET category_id = $1 WHERE category_id = $2
+         AND NOT EXISTS (SELECT 1 FROM category_parents x WHERE x.user_id = category_parents.user_id AND x.category_id = $1)`,
+      [into_category_id, id],
+    );
+    await db.query(`UPDATE category_parents SET parent_id = $1 WHERE parent_id = $2`, [into_category_id, id]);
+    await db.query(
+      `DELETE FROM category_parents WHERE category_id = $1 OR parent_id = $1 OR category_id = parent_id`,
+      [id],
+    );
     await db.query(`DELETE FROM categories WHERE id = $1`, [id]);
 
     await db.query("COMMIT");

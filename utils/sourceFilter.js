@@ -5,8 +5,8 @@
  * An account lives in two unlinked tables: `sources` (used on the source side of EXPENSES)
  * and `targets` (used on the target side of INCOMES). They are joined only by name within a
  * single user (no id link). So filtering by a set of source ids must match BOTH:
- *   - expenses whose `source_id` is one of the selected ids, AND
- *   - incomes whose target is the same-named account, resolved per owner
+ *   - rows whose `source_id` is one of the selected ids (expenses, transfers out), AND
+ *   - incomes and transfers whose target is the same-named account, resolved per owner
  *     (the selected source's name == the income's target name, for the same user).
  *
  * Selecting only `source_id` (the old behaviour) silently dropped every income on the
@@ -54,7 +54,7 @@ function buildSourceFilterClause(sourceIds, paramIndex, alias = "t") {
   const clause = `(
     ${a}source_id = ANY(${p}::int[])
     OR (
-      LOWER(${a}type) = 'income'
+      LOWER(${a}type) IN ('income', 'transfer')
       AND ${a}target_id IN (
         SELECT tg2.id FROM targets tg2
         JOIN sources s2 ON s2.user_id = tg2.user_id
