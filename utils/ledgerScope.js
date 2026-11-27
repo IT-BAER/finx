@@ -29,4 +29,13 @@ function ledgerAccountFilterClause(paramIndex, { t = "t", s = "s", tg = "tg" } =
   )`;
 }
 
-module.exports = { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause };
+/** "As user" view: member rows touching an account owned by user $p (the owner's own rows are matched separately). */
+function ledgerOwnerClause(paramIndex, { t = "t", s = "s", tg = "tg" } = {}) {
+  return `EXISTS (
+    SELECT 1 FROM ledger_scope ls
+    WHERE ls.owner_id = $${paramIndex}::int
+      AND ${touchesScope({ t, s, tg })}
+  )`;
+}
+
+module.exports = { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause, ledgerOwnerClause };

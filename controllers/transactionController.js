@@ -13,8 +13,8 @@ const { incomePred, expensePred } = require("../utils/txnInclusion");
 const { hidesTransfers, transferVisibilityClause } = require("../middleware/clientFeatures");
 const { isTransfer, validateTransfer, transferWriteConflict, reportFields, accountSides } = require("../utils/transferRules");
 const { ensureAccount } = require("../utils/ensureAccount");
-const { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause } = require("../utils/ledgerScope");
-const { buildShareVisibilityClause, isLedgerOnly } = require("../utils/shareVisibility");
+const { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause, ledgerOwnerClause } = require("../utils/ledgerScope");
+const { buildShareVisibilityClause, isLedgerOnly, shareFilterAdmits } = require("../utils/shareVisibility");
 
 const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
@@ -283,25 +283,7 @@ const getTransactions = async (req, res) => {
     // Normalize search query for case-insensitive, accent-insensitive search
     const searchQuery = q ? q.trim() : null;
 
-    if (validAsUserId) {
-      // If a specific accessible user is requested, respect sharing permissions at row level
-      const allTransactions = await Transaction.findByUserIdWithSharing(
-        validAsUserId,
-        req.user.id,
-        100,
-        { hideTransfers: hidesTransfers(req) },
-      );
-      const total = allTransactions.length;
-      const transactions = allTransactions.slice(offsetNum, offsetNum + limitNum);
-      const hasMore = offsetNum + transactions.length < total;
-      return res.json({
-        success: true,
-        transactions,
-        pagination: { limit: limitNum, offset: offsetNum, total, hasMore },
-      });
-    }
-
-    // Otherwise, return all accessible data (mine + any shared to me) with pagination.
+    // All accessible data (mine + any shared to me) with pagination; asUserId narrows it to one owner's side.
     // Share source filters are enforced in SQL so the page, its count and its totals see one set.
     const sharesRes = await db.query(
       "SELECT owner_user_id, source_filter FROM sharing_permissions WHERE shared_with_user_id = $1",
@@ -375,6 +357,13 @@ const getTransactions = async (req, res) => {
       paramIndex++;
     }
 
+    // "As user": that owner's rows plus member rows on that owner's accounts, inside the same visibility.
+    if (validAsUserId) {
+      searchCondition += ` AND (t.user_id = $${paramIndex} OR ${ledgerOwnerClause(paramIndex)})`;
+      queryParams.push(validAsUserId);
+      paramIndex++;
+    }
+
     // Every param appended after the base params belongs to the WHERE filter, so the
     // count/totals queries can reuse them verbatim (keeps count honest under a source filter).
     const filterParams = queryParams.slice(baseParams.length);
@@ -408,83 +397,10 @@ const getTransactions = async (req, res) => {
     const result = await db.query(query, queryParams);
     const rows = result.rows;
 
-    // Compute per-owner edit capability for requester based on sharing_permissions
-    const distinctOwnerIds = [...new Set(rows.map((r) => r.user_id))];
-    const otherOwners = distinctOwnerIds.filter(
-      (uid) => Number(uid) !== Number(req.user.id),
-    );
-
-    let permsByOwner = {};
-    if (otherOwners.length > 0) {
-      // Parameter $1 is the requester (shared_with_user_id), owners start at $2..$N
-      const ownersPlaceholders = otherOwners
-        .map((_, i) => `$${i + 2}`)
-        .join(", ");
-      const permQuery = `
-        SELECT owner_user_id, permission_level, source_filter
-        FROM sharing_permissions
-        WHERE shared_with_user_id = $1 AND owner_user_id IN (${ownersPlaceholders})
-      `;
-      const permRes = await db.query(permQuery, [req.user.id, ...otherOwners]);
-      // Use for..of to allow awaiting name enrichment
-      permsByOwner = {};
-      for (const r of permRes.rows) {
-        const level = String(r.permission_level || "").trim().toLowerCase();
-        const writableLevels = new Set([
-          "write",
-          "edit",
-          "read_write",
-          "read-write",
-          "rw",
-          "readwrite",
-          "full",
-          "owner",
-        ]);
-        const writable = writableLevels.has(level);
-
-        let allowedSourceIdsNum = null;
-        let allowedSourceIdsStr = null;
-        let allowedSourceNamesLower = null;
-        if (r.source_filter) {
-          try {
-            const parsed = JSON.parse(r.source_filter);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              const nums = [];
-              const strs = [];
-              for (const x of parsed) {
-                const n = Number(x);
-                if (!Number.isNaN(n)) nums.push(n);
-                strs.push(String(x));
-              }
-              allowedSourceIdsNum = nums.length > 0 ? nums : null;
-              allowedSourceIdsStr = strs.length > 0 ? strs : null;
-              if (nums.length > 0) {
-                // Enrich with names of the allowed source ids for name-based fallback (income -> target name matches source name)
-                try {
-                  const namesRes = await db.query(
-                    `SELECT name FROM sources WHERE user_id = $1 AND id = ANY($2)`,
-                    [r.owner_user_id, nums],
-                  );
-                  allowedSourceNamesLower = namesRes.rows
-                    .map((row) => String(row.name || "").trim().toLowerCase())
-                    .filter((s) => s.length > 0);
-                } catch (e) {
-                  // ignore name enrichment errors
-                }
-              }
-            }
-          } catch (e) {
-            // ignore parse errors; treat as no additional source scoping
-          }
-        }
-
-        permsByOwner[r.owner_user_id] = {
-          writable,
-          allowedSourceIdsNum,
-          allowedSourceIdsStr,
-          allowedSourceNamesLower,
-        };
-      }
+    // Per-owner share meta (writable level + source filter) decides visibility and can_edit.
+    const permsByOwner = {};
+    for (const uid of new Set(rows.map((r) => Number(r.user_id)))) {
+      if (uid !== Number(req.user.id)) permsByOwner[uid] = await getSharingPermissionMeta(uid, req.user.id);
     }
 
     const transactions = rows.reduce((acc, { ledger_visible: ledgerVisible, share_visible: shareVisible, ...row }) => {
@@ -496,55 +412,16 @@ const getTransactions = async (req, res) => {
         return acc;
       }
       const meta = permsByOwner[ownerId];
-      if (!meta) {
+      if (!meta || !meta.exists) {
         // A ledger member's row on an account the requester can see: read-only.
         if (ledgerVisible === true) acc.push({ ...row, owner_user_id: ownerId, can_edit: false, ledger_only });
         return acc;
       }
-      // Visibility: if a source filter is defined, only include when row matches allowed sources
-      const hasNumList = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStrList = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      let visible = true;
-      if (hasNumList || hasStrList) {
-        const sidNum = row.source_id != null ? Number(row.source_id) : null;
-        const tidNum = row.target_id != null ? Number(row.target_id) : null;
-        const sidStr = row.source_id != null ? String(row.source_id) : null;
-        const tidStr = row.target_id != null ? String(row.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        visible = !!(numMatch || strMatch);
-        if (!visible && ["income", "transfer"].includes(String(row.type).toLowerCase())) {
-          // Name-based fallback: income target name equals allowed source name
-          const tname = String(row.target_name || "").trim().toLowerCase();
-          if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
-            visible = true;
-          }
-        }
-      }
-      if (!visible && ledgerVisible !== true) {
+      const admitted = shareFilterAdmits(meta, row);
+      if (!admitted && ledgerVisible !== true) {
         return acc;
       }
-      // Compute can_edit (writable + within allowed list if present)
-      let can_edit = false;
-      if (meta.writable) {
-        if (hasNumList || hasStrList) {
-          const sidNum = row.source_id != null ? Number(row.source_id) : null;
-          const tidNum = row.target_id != null ? Number(row.target_id) : null;
-          const sidStr = row.source_id != null ? String(row.source_id) : null;
-          const tidStr = row.target_id != null ? String(row.target_id) : null;
-          const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-          const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-          can_edit = !!(numMatch || strMatch);
-          if (!can_edit && ["income", "transfer"].includes(String(row.type).toLowerCase())) {
-            const tname = String(row.target_name || "").trim().toLowerCase();
-            if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
-              can_edit = true;
-            }
-          }
-        } else {
-          can_edit = true;
-        }
-      }
+      const can_edit = meta.writable && admitted;
       acc.push({ ...row, owner_user_id: ownerId, can_edit, ledger_only });
       return acc;
     }, []);
@@ -694,27 +571,7 @@ const updateTransaction = async (req, res) => {
       const meta = await getSharingPermissionMeta(ownerId, req.user.id);
       if (!meta.exists) return res.status(404).json({ message: "Transaction not found" });
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNum = transaction.source_id != null ? Number(transaction.source_id) : null;
-        const tidNum = transaction.target_id != null ? Number(transaction.target_id) : null;
-        const sidStr = transaction.source_id != null ? String(transaction.source_id) : null;
-        const tidStr = transaction.target_id != null ? String(transaction.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: target name equals an allowed source name
-          if (String(transaction.type).toLowerCase() === "income") {
-            const tname = String(transaction.target_name || "").trim().toLowerCase();
-            if (!(tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      if (!shareFilterAdmits(meta, transaction)) return res.status(403).json({ message: "Forbidden" });
     }
 
     const conflict = transferWriteConflict({
@@ -823,27 +680,8 @@ const updateTransaction = async (req, res) => {
     if (!isOwner) {
       const meta = await getSharingPermissionMeta(ownerId, req.user.id);
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNumNew = source_id != null ? Number(source_id) : null;
-        const tidNumNew = target_id != null ? Number(target_id) : null;
-        const sidStrNew = source_id != null ? String(source_id) : null;
-        const tidStrNew = target_id != null ? String(target_id) : null;
-        const numMatch = (sidNumNew != null && meta.allowedSourceIdsNum?.includes(sidNumNew)) || (tidNumNew != null && meta.allowedSourceIdsNum?.includes(tidNumNew));
-        const strMatch = (sidStrNew != null && meta.allowedSourceIdsStr?.includes(sidStrNew)) || (tidStrNew != null && meta.allowedSourceIdsStr?.includes(tidStrNew));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: new target name equals an allowed source name
-          if (String(type || transaction.type).toLowerCase() === "income") {
-            const tnameNew = String(target || transaction.target_name || "").trim().toLowerCase();
-            if (!(tnameNew && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tnameNew))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      const next = { source_id, type: type || transaction.type, target_name: target || transaction.target_name };
+      if (!shareFilterAdmits(meta, next)) return res.status(403).json({ message: "Forbidden" });
     }
 
     // Own-account sides of the resulting row are promoted to accounts (owner's sources).
@@ -961,27 +799,7 @@ const deleteTransaction = async (req, res) => {
       if (!meta.exists) return res.status(404).json({ message: "Transaction not found" });
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
 
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNum = transaction.source_id != null ? Number(transaction.source_id) : null;
-        const tidNum = transaction.target_id != null ? Number(transaction.target_id) : null;
-        const sidStr = transaction.source_id != null ? String(transaction.source_id) : null;
-        const tidStr = transaction.target_id != null ? String(transaction.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: match by target name = allowed source name
-          if (String(transaction.type).toLowerCase() === "income") {
-            const tname = String(transaction.target_name || "").trim().toLowerCase();
-            if (!(tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      if (!shareFilterAdmits(meta, transaction)) return res.status(403).json({ message: "Forbidden" });
     }
 
     // Authorized; remove any cross-user mirror BEFORE deleting the origin

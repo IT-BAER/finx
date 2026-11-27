@@ -1,3 +1,4 @@
+const { parseShareFilterIds } = require("../utils/shareVisibility");
 const db = require("../config/db");
 
 class SharingPermission {
@@ -167,16 +168,14 @@ class SharingPermission {
     const values = [owner_user_id];
 
     // Add source filter if it exists
-    if (permission.source_filter) {
-      try {
-        const sourceIds = JSON.parse(permission.source_filter);
-        if (Array.isArray(sourceIds) && sourceIds.length > 0) {
-          query += ` AND (t.source_id = ANY($${values.length + 1}) OR t.target_id = ANY($${values.length + 1}))`;
-          values.push(sourceIds);
-        }
-      } catch (err) {
-        console.error("Error parsing source_filter:", err);
-      }
+    // Same rule as buildShareVisibilityClause: allowed source id, or income/transfer into an allowed account by name.
+    const sourceIds = parseShareFilterIds(permission.source_filter);
+    if (sourceIds) {
+      const p = values.length + 1;
+      query += ` AND (t.source_id = ANY($${p}::int[])
+        OR (t.type IN ('income', 'transfer') AND LOWER(TRIM(tg.name)) IN (
+          SELECT LOWER(TRIM(so.name)) FROM sources so WHERE so.user_id = $1 AND so.id = ANY($${p}::int[]))))`;
+      values.push(sourceIds);
     }
 
     query += `

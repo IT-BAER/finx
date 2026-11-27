@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert");
-const { ledgerVisibleClause, ledgerAccountFilterClause, LEDGER_SCOPE_CTE } = require("../utils/ledgerScope");
+const { ledgerVisibleClause, ledgerAccountFilterClause, ledgerOwnerClause, LEDGER_SCOPE_CTE } = require("../utils/ledgerScope");
 
 test("visible clause matches member rows by source name or income/transfer target name", () => {
   const c = ledgerVisibleClause();
@@ -30,4 +30,12 @@ test("account filter binds the selected ids as one int array at the given index"
 
 test("scope CTE calls the SQL function with the requester param", () => {
   assert.strictEqual(LEDGER_SCOPE_CTE(1), "ledger_scope AS (SELECT * FROM finx_ledger_scope($1::int))");
+});
+
+test("owner clause keeps member rows on accounts owned by the given user", () => {
+  const c = ledgerOwnerClause(4);
+  assert.ok(c.includes("ls.owner_id = $4::int"));
+  assert.strictEqual((c.match(/\$\d+/g) || []).length, 1);
+  assert.ok(c.includes("ls.member_id = t.user_id"));
+  assert.ok(c.includes("t.type IN ('income', 'transfer')"));
 });

@@ -19,8 +19,8 @@ function parseShareFilterIds(raw) {
 
 /**
  * Own rows, rows of owners sharing without a filter, and rows of filtered owners
- * whose source or target id is allowed (or, for income/transfer, whose target name
- * equals an allowed source name). The target-id match mirrors the legacy list rule.
+ * whose source id is allowed (or, for income/transfer, whose target name equals an
+ * allowed source name). Target ids live in another table and never match the filter.
  */
 function buildShareVisibilityClause(perms, startIndex, { requesterIndex, requesterId = null, t = "t", tg = "tg" }) {
   const byOwner = new Map();
@@ -39,7 +39,7 @@ function buildShareVisibilityClause(perms, startIndex, { requesterIndex, request
     const o = `$${i}`;
     const a = `$${i + 1}::int[]`;
     parts.push(`(${t}.user_id = ${o} AND (
-        ${t}.source_id = ANY(${a}) OR ${t}.target_id = ANY(${a})
+        ${t}.source_id = ANY(${a})
         OR (${t}.type IN ('income', 'transfer') AND LOWER(TRIM(${tg}.name)) IN (
           SELECT LOWER(TRIM(so.name)) FROM sources so
           WHERE so.user_id = ${o} AND so.id = ANY(${a}) AND TRIM(so.name) <> ''))))`);
@@ -54,4 +54,19 @@ function isLedgerOnly(row, requesterId) {
   return Number(row.user_id) !== Number(requesterId) && row.share_visible !== true;
 }
 
-module.exports = { parseShareFilterIds, buildShareVisibilityClause, isLedgerOnly };
+/**
+ * Same rule in JS for one row, with `meta` from getSharingPermissionMeta: no filter admits all;
+ * else an allowed source id, or an income/transfer whose target name is an allowed source name.
+ */
+function shareFilterAdmits(meta, { source_id, type, target_name }) {
+  const nums = meta?.allowedSourceIdsNum || [];
+  const strs = meta?.allowedSourceIdsStr || [];
+  const names = meta?.allowedSourceNamesLower || [];
+  if (nums.length === 0 && strs.length === 0) return true;
+  if (source_id != null && (nums.includes(Number(source_id)) || strs.includes(String(source_id)))) return true;
+  if (!["income", "transfer"].includes(String(type).toLowerCase())) return false;
+  const tname = String(target_name || "").trim().toLowerCase();
+  return tname !== "" && names.includes(tname);
+}
+
+module.exports = { parseShareFilterIds, buildShareVisibilityClause, isLedgerOnly, shareFilterAdmits };
