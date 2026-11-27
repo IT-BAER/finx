@@ -173,6 +173,7 @@ app.use("/api/categories", require("./routes/category"));
 app.use("/api/transactions", transactionWriteLimiter, require("./routes/transaction"));
 app.use("/api/recurring-transactions", transactionWriteLimiter, require("./routes/recurring-transactions"));
 app.use("/api/sources", require("./routes/source"));
+app.use("/api/accounts", require("./routes/account"));
 app.use("/api/targets", require("./routes/target"));
 app.use("/api/merchant-rules", require("./routes/merchantRule"));
 app.use("/api/sharing", require("./routes/sharing"));

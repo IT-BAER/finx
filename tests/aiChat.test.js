@@ -862,3 +862,18 @@ test("realQueryTransactions splits q into words and matches any of them", async 
   delete require.cache[require.resolve("../config/db")];
   delete require.cache[require.resolve("../services/aiChat")];
 });
+
+test("balances tool lists the ledger accounts and totals the requester's net worth", () => {
+  const { balancesToolResult } = require("../services/aiChat");
+  const out = balancesToolResult([
+    { name: "Joint", balance: 30, isSynced: false, accountType: "bank", includeInNetWorth: true, isArchived: false, isShared: false },
+    { name: "Theirs", balance: 500, isSynced: false, accountType: "savings", includeInNetWorth: true, isArchived: false, isShared: true },
+    { name: "Loan", balance: -100, isSynced: false, accountType: "loan", includeInNetWorth: false, isArchived: true, isShared: false },
+  ]);
+  assert.deepEqual(out.balances[1], {
+    name: "Theirs", balance: 500, is_synced: false, is_account: true, account_type: "savings",
+    include_in_net_worth: true, is_archived: false, is_shared: true,
+  });
+  assert.equal(out.balances.length, 3);
+  assert.equal(out.total, 30);
+});

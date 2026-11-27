@@ -6,8 +6,12 @@ const {
   updateSource,
   updateOpeningBalance,
   deleteSource,
+  updateAccount,
+  updateOrder,
 } = require("../controllers/sourceController");
 const auth = require("../middleware/auth");
+const { validateParams, validateBody } = require("../middleware/validation");
+const { accountUpdateSchema, accountIdParamSchema, sourceOrderSchema } = require("../utils/accountEdit");
 
 // All routes require authentication
 router.use(auth);
@@ -17,6 +21,12 @@ router.post("/", createSource);
 
 // Get all sources for user
 router.get("/", getSources);
+
+// Account order (registered before the /:id routes)
+router.put("/order", validateBody(sourceOrderSchema), updateOrder);
+
+// Account metadata and current balance (owner only)
+router.put("/:id/account", validateParams(accountIdParamSchema), validateBody(accountUpdateSchema), updateAccount);
 
 // Update source
 router.put("/:id", updateSource);

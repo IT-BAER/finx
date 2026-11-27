@@ -113,7 +113,7 @@ const CHAT_TOOLS = [
     type: "function",
     function: {
       name: "get_account_balances",
-      description: "Current balance of every one of the user's accounts, plus the total.",
+      description: "Current balance of every account the user can see (own, and shared with them: is_shared), plus total = the user's net worth (own accounts with include_in_net_worth).",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -301,36 +301,27 @@ const realGetBreakdown = async ({ userId, start_date, end_date }) => {
   return { expense_by_category };
 };
 
+/** Tool output from rowToBalance rows: every ledger account (all is_account), total = net worth. */
+const balancesToolResult = (rows) => ({
+  balances: rows.map((b) => ({
+    name: b.name,
+    balance: b.balance,
+    is_synced: b.isSynced,
+    is_account: true,
+    account_type: b.accountType,
+    include_in_net_worth: b.includeInNetWorth,
+    is_archived: b.isArchived,
+    is_shared: b.isShared,
+  })),
+  total: sumTotal(rows),
+});
+
 const realGetBalances = async ({ userId }) => {
   const db = require("../config/db");
-  const { getAccessibleUserIds } = require("../utils/access");
-
-  let userIds = await getAccessibleUserIds(userId, "all");
-  if (!Array.isArray(userIds) || userIds.length === 0) userIds = [userId];
-  // This repo has no SimpleFIN / synced_balance column — see utils/accountBalance.js.
-  const { text, values } = buildBalancesQuery(userIds, { withSynced: false });
+  // This repo has no SimpleFIN / synced_balance column, see utils/accountBalance.js.
+  const { text, values } = buildBalancesQuery(userId, { withSynced: false });
   const result = await db.query(text, values);
-  const rows = result.rows.map(rowToBalance);
-  const meta = await db.query(
-    "SELECT id, is_account, account_type, include_in_net_worth, is_archived FROM sources WHERE id = ANY($1::int[])",
-    [rows.map((b) => b.sourceId)],
-  );
-  const metaById = new Map(meta.rows.map((m) => [m.id, m]));
-  return {
-    balances: rows.map((b) => {
-      const m = metaById.get(b.sourceId) || {};
-      return {
-        name: b.name,
-        balance: b.balance,
-        is_synced: b.isSynced,
-        is_account: m.is_account ?? false,
-        account_type: m.account_type ?? "bank",
-        include_in_net_worth: m.include_in_net_worth ?? true,
-        is_archived: m.is_archived ?? false,
-      };
-    }),
-    total: sumTotal(rows),
-  };
+  return balancesToolResult(result.rows.map(rowToBalance));
 };
 
 /**
@@ -527,4 +518,5 @@ module.exports = {
   monthlyCapUsd,
   isOverMonthlyCap,
   getMonthlyCostUsd: realGetMonthlyCostUsd,
+  balancesToolResult,
 };

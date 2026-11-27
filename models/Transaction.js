@@ -645,7 +645,7 @@ class Transaction {
               allowedSourceIdsStr.includes(sidStr)) ||
             (hasStr && tidStr != null && allowedSourceIdsStr.includes(tidStr));
           can_edit = !!(numMatch || strMatch);
-          if (!can_edit && String(row.type).toLowerCase() === "income") {
+          if (!can_edit && ["income", "transfer"].includes(String(row.type).toLowerCase())) {
             const tname = String(row.target_name || "").trim().toLowerCase();
             if (
               tname &&

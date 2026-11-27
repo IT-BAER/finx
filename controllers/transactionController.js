@@ -13,6 +13,7 @@ const { incomePred, expensePred } = require("../utils/txnInclusion");
 const { hidesTransfers, transferVisibilityClause } = require("../middleware/clientFeatures");
 const { isTransfer, validateTransfer, transferWriteConflict, reportFields, accountSides } = require("../utils/transferRules");
 const { ensureAccount } = require("../utils/ensureAccount");
+const { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause } = require("../utils/ledgerScope");
 
 const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
@@ -306,15 +307,16 @@ const getTransactions = async (req, res) => {
       accessibleUserIds = [req.user.id];
     }
 
-    // Build a single query to fetch transactions for all accessible users
+    // $1 = requester (ledger scope), $2.. = accessible user ids, then the filter params.
     const placeholders = accessibleUserIds
-      .map((_, i) => `$${i + 1}`)
+      .map((_, i) => `$${i + 2}`)
       .join(", ");
+    const baseParams = [req.user.id, ...accessibleUserIds];
 
     // Build search condition if search query is provided
     let searchCondition = "";
-    let queryParams = [...accessibleUserIds];
-    let paramIndex = accessibleUserIds.length + 1;
+    let queryParams = [...baseParams];
+    let paramIndex = baseParams.length + 1;
 
     if (searchQuery) {
       // Search across description, category name, source name, target name, and amount
@@ -358,28 +360,35 @@ const getTransactions = async (req, res) => {
     else if (excluded === "only") searchCondition += " AND t.exclude_from_reports = TRUE";
     searchCondition += transferVisibilityClause(req, "t");
 
-    // Source filter: match the selected accounts on either the source (expense) or target
-    // (income) side, so a filtered account shows both its incomes and expenses.
+    // Source filter: the account's ledger (rows of every member of the selected accounts,
+    // either side), OR today's owner-scoped match so a filter on a payee (not an account) still works.
     const srcFilter = buildSourceFilterClause(sourceIds, paramIndex, "t");
     if (srcFilter.clause) {
-      searchCondition += ` AND ${srcFilter.clause}`;
       queryParams.push(...srcFilter.values);
       paramIndex = srcFilter.nextIndex;
+      searchCondition += ` AND (${srcFilter.clause} OR ${ledgerAccountFilterClause(paramIndex)})`;
+      queryParams.push(sourceIds);
+      paramIndex++;
     }
 
-    // Every param appended after the accessible-user ids belongs to the WHERE filter, so the
+    // Every param appended after the base params belongs to the WHERE filter, so the
     // count/totals queries can reuse them verbatim (keeps count honest under a source filter).
-    const filterParams = queryParams.slice(accessibleUserIds.length);
+    const filterParams = queryParams.slice(baseParams.length);
+
+    // Visible = today's accessible owners OR member rows on an account the requester can see.
+    const visibility = `(t.user_id IN (${placeholders}) OR ${ledgerVisibleClause()})`;
 
     const query = `
+      WITH ${LEDGER_SCOPE_CTE(1)}
       SELECT t.*, c.name as category_name, s.name as source_name, tg.name as target_name,
-             t.recurring_transaction_id as recurring_id, rt.recurrence_type as recurring_recurrence_type
+             t.recurring_transaction_id as recurring_id, rt.recurrence_type as recurring_recurrence_type,
+             ${ledgerVisibleClause()} AS ledger_visible
       FROM transactions t
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN sources s ON t.source_id = s.id
       LEFT JOIN targets tg ON t.target_id = tg.id
       LEFT JOIN recurring_transactions rt ON t.recurring_transaction_id = rt.id
-      WHERE t.user_id IN (${placeholders})
+      WHERE ${visibility}
       ${searchCondition}
       ${buildTransactionOrderBy(sort, order)}
       LIMIT $${paramIndex} OFFSET $${paramIndex + 1};
@@ -474,7 +483,7 @@ const getTransactions = async (req, res) => {
       }
     }
 
-    const transactions = rows.reduce((acc, row) => {
+    const transactions = rows.reduce((acc, { ledger_visible: ledgerVisible, ...row }) => {
       const ownerId = row.user_id;
       // Owner can always view and edit their own
       if (Number(ownerId) === Number(req.user.id)) {
@@ -483,7 +492,9 @@ const getTransactions = async (req, res) => {
       }
       const meta = permsByOwner[ownerId];
       if (!meta) {
-        return acc; // no visibility without a sharing record
+        // A ledger member's row on an account the requester can see: read-only.
+        if (ledgerVisible === true) acc.push({ ...row, owner_user_id: ownerId, can_edit: false });
+        return acc;
       }
       // Visibility: if a source filter is defined, only include when row matches allowed sources
       const hasNumList = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
@@ -497,7 +508,7 @@ const getTransactions = async (req, res) => {
         const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
         const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
         visible = !!(numMatch || strMatch);
-        if (!visible && String(row.type).toLowerCase() === "income") {
+        if (!visible && ["income", "transfer"].includes(String(row.type).toLowerCase())) {
           // Name-based fallback: income target name equals allowed source name
           const tname = String(row.target_name || "").trim().toLowerCase();
           if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
@@ -505,7 +516,7 @@ const getTransactions = async (req, res) => {
           }
         }
       }
-      if (!visible) {
+      if (!visible && ledgerVisible !== true) {
         return acc;
       }
       // Compute can_edit (writable + within allowed list if present)
@@ -519,7 +530,7 @@ const getTransactions = async (req, res) => {
           const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
           const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
           can_edit = !!(numMatch || strMatch);
-          if (!can_edit && String(row.type).toLowerCase() === "income") {
+          if (!can_edit && ["income", "transfer"].includes(String(row.type).toLowerCase())) {
             const tname = String(row.target_name || "").trim().toLowerCase();
             if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
               can_edit = true;
@@ -540,6 +551,7 @@ const getTransactions = async (req, res) => {
     let totals = null;
     if (offsetNum === 0) {
       const aggQuery = `
+        WITH ${LEDGER_SCOPE_CTE(1)}
         SELECT
           COUNT(*) AS total,
           COALESCE(SUM(CASE WHEN ${incomePred("t")} THEN t.amount ELSE 0 END), 0) AS income,
@@ -548,10 +560,10 @@ const getTransactions = async (req, res) => {
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN sources s ON t.source_id = s.id
         LEFT JOIN targets tg ON t.target_id = tg.id
-        WHERE t.user_id IN (${placeholders})
+        WHERE ${visibility}
         ${searchCondition}
       `;
-      const aggResult = await db.query(aggQuery, [...accessibleUserIds, ...filterParams]);
+      const aggResult = await db.query(aggQuery, [...baseParams, ...filterParams]);
       const agg = aggResult.rows[0];
       total = parseInt(agg.total, 10);
       const income = parseFloat(agg.income);
@@ -1232,15 +1244,12 @@ const getDashboardData = async (req, res) => {
 };
 
 /**
- * Per-account balances: opening balance + all-time net. See utils/accountBalance.js for the
- * sign convention. withSynced:false — this repo has no SimpleFIN and no synced_balance column.
+ * Per-account balances over the shared-account ledger: opening balance + all-time net.
+ * `total` is the requester's net worth. withSynced:false: this repo has no synced_balance column.
  */
 const getAccountBalances = async (req, res) => {
   try {
-    let userIds = await getAccessibleUserIds(req.user.id, "all");
-    if (!Array.isArray(userIds) || userIds.length === 0) userIds = [req.user.id];
-
-    const { text, values } = buildBalancesQuery(userIds, { withSynced: false });
+    const { text, values } = buildBalancesQuery(req.user.id, { withSynced: false });
     const result = await db.query(text, values);
     const balances = result.rows.map(rowToBalance);
 
