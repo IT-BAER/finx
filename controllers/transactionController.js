@@ -14,6 +14,7 @@ const { hidesTransfers, transferVisibilityClause } = require("../middleware/clie
 const { isTransfer, validateTransfer, transferWriteConflict, reportFields, accountSides } = require("../utils/transferRules");
 const { ensureAccount } = require("../utils/ensureAccount");
 const { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause } = require("../utils/ledgerScope");
+const { buildShareVisibilityClause, isLedgerOnly } = require("../utils/shareVisibility");
 
 const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
@@ -300,18 +301,15 @@ const getTransactions = async (req, res) => {
       });
     }
 
-    // Otherwise, return all accessible data (mine + any shared to me) with pagination
-    let accessibleUserIds = await getAccessibleUserIds(req.user.id, "all");
-    // Safety guard: always include requester to avoid empty IN ()
-    if (!Array.isArray(accessibleUserIds) || accessibleUserIds.length === 0) {
-      accessibleUserIds = [req.user.id];
-    }
-
-    // $1 = requester (ledger scope), $2.. = accessible user ids, then the filter params.
-    const placeholders = accessibleUserIds
-      .map((_, i) => `$${i + 2}`)
-      .join(", ");
-    const baseParams = [req.user.id, ...accessibleUserIds];
+    // Otherwise, return all accessible data (mine + any shared to me) with pagination.
+    // Share source filters are enforced in SQL so the page, its count and its totals see one set.
+    const sharesRes = await db.query(
+      "SELECT owner_user_id, source_filter FROM sharing_permissions WHERE shared_with_user_id = $1",
+      [req.user.id],
+    );
+    // $1 = requester (own rows + ledger scope), then the share visibility params, then the filter params.
+    const shareVis = buildShareVisibilityClause(sharesRes.rows, 2, { requesterIndex: 1, requesterId: req.user.id });
+    const baseParams = [req.user.id, ...shareVis.values];
 
     // Build search condition if search query is provided
     let searchCondition = "";
@@ -381,14 +379,14 @@ const getTransactions = async (req, res) => {
     // count/totals queries can reuse them verbatim (keeps count honest under a source filter).
     const filterParams = queryParams.slice(baseParams.length);
 
-    // Visible = today's accessible owners OR member rows on an account the requester can see.
-    const visibility = `(t.user_id IN (${placeholders}) OR ${ledgerVisibleClause()})`;
+    // Visible = own rows, rows a share admits, OR member rows on an account the requester can see.
+    const visibility = `(${shareVis.clause} OR ${ledgerVisibleClause()})`;
 
     const query = `
       WITH ${LEDGER_SCOPE_CTE(1)}
       SELECT t.*, c.name as category_name, s.name as source_name, tg.name as target_name,
              t.recurring_transaction_id as recurring_id, rt.recurrence_type as recurring_recurrence_type,
-             ${ledgerVisibleClause()} AS ledger_visible
+             ${ledgerVisibleClause()} AS ledger_visible, ${shareVis.clause} AS share_visible
       FROM transactions t
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN sources s ON t.source_id = s.id
@@ -489,17 +487,18 @@ const getTransactions = async (req, res) => {
       }
     }
 
-    const transactions = rows.reduce((acc, { ledger_visible: ledgerVisible, ...row }) => {
+    const transactions = rows.reduce((acc, { ledger_visible: ledgerVisible, share_visible: shareVisible, ...row }) => {
       const ownerId = row.user_id;
+      const ledger_only = isLedgerOnly({ user_id: ownerId, share_visible: shareVisible }, req.user.id);
       // Owner can always view and edit their own
       if (Number(ownerId) === Number(req.user.id)) {
-        acc.push({ ...row, owner_user_id: ownerId, can_edit: true });
+        acc.push({ ...row, owner_user_id: ownerId, can_edit: true, ledger_only });
         return acc;
       }
       const meta = permsByOwner[ownerId];
       if (!meta) {
         // A ledger member's row on an account the requester can see: read-only.
-        if (ledgerVisible === true) acc.push({ ...row, owner_user_id: ownerId, can_edit: false });
+        if (ledgerVisible === true) acc.push({ ...row, owner_user_id: ownerId, can_edit: false, ledger_only });
         return acc;
       }
       // Visibility: if a source filter is defined, only include when row matches allowed sources
@@ -546,7 +545,7 @@ const getTransactions = async (req, res) => {
           can_edit = true;
         }
       }
-      acc.push({ ...row, owner_user_id: ownerId, can_edit });
+      acc.push({ ...row, owner_user_id: ownerId, can_edit, ledger_only });
       return acc;
     }, []);
 
@@ -600,14 +599,28 @@ const getTransactionById = async (req, res) => {
       return res.status(404).json({ message: "Transaction not found" });
     }
 
-    // Check if transaction belongs to user or is shared to user
-    if (transaction.user_id !== req.user.id) {
-      // Verify sharing permission row-level for this owner->requester
-      // Viewing is solely controlled by source-based sharing now; use 'all' to determine access
-      const accessibleUserIds = await getAccessibleUserIds(req.user.id, "all");
-      if (!accessibleUserIds.includes(transaction.user_id)) {
+    // Same visibility as the list: own, admitted by a share's source filter, or on a visible shared account.
+    let ledgerOnly = false;
+    if (Number(transaction.user_id) !== Number(req.user.id)) {
+      const sharesRes = await db.query(
+        "SELECT owner_user_id, source_filter FROM sharing_permissions WHERE shared_with_user_id = $1",
+        [req.user.id],
+      );
+      const shareVis = buildShareVisibilityClause(sharesRes.rows, 3, { requesterIndex: 1, requesterId: req.user.id });
+      const visRes = await db.query(
+        `WITH ${LEDGER_SCOPE_CTE(1)}
+         SELECT ${shareVis.clause} AS share_visible, ${ledgerVisibleClause()} AS ledger_visible
+         FROM transactions t
+         LEFT JOIN sources s ON t.source_id = s.id
+         LEFT JOIN targets tg ON t.target_id = tg.id
+         WHERE t.id = $2`,
+        [req.user.id, transaction.id, ...shareVis.values],
+      );
+      const vis = visRes.rows[0];
+      if (!vis || (vis.share_visible !== true && vis.ledger_visible !== true)) {
         return res.status(404).json({ message: "Transaction not found" });
       }
+      ledgerOnly = isLedgerOnly({ user_id: transaction.user_id, share_visible: vis.share_visible }, req.user.id);
     }
 
     // Check for associated recurring transaction
@@ -630,6 +643,7 @@ const getTransactionById = async (req, res) => {
       success: true,
       transaction: {
         ...transaction,
+        ledger_only: ledgerOnly,
         recurring: recurringTransaction || null,
       },
     });

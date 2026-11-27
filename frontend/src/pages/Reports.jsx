@@ -1704,11 +1704,23 @@ const Reports = () => {
       {/* Summary Cards */}
       {reportData?.summary && (
           <SummaryCards
-            summary={reportData.summary}
-            timeRange={timeRange}
-            startDate={getDateRange().startDate}
-            endDate={getDateRange().endDate}
-            dailyExpensesSeries={dailyExpensesData || []}
+            totalIncome={totalIncome}
+            totalExpenses={totalExpensesValue}
+            netSavings={netSavings}
+            averageExpense={(() => {
+              const { startDate: s, endDate: e } = getDateRange();
+              if (!s || !e) return 0;
+              const days = Math.ceil(Math.abs(new Date(e) - new Date(s)) / (1000 * 60 * 60 * 24)) + 1;
+              const total = (dailyExpensesData || []).reduce((sum, item) => sum + parseFloat(item.total || 0), 0);
+              if (timeRange === 'yearly') return total / 12;
+              if (timeRange === 'monthly') { const weeks = days / 7; return weeks > 0 ? total / weeks : 0; }
+              return days > 0 ? total / days : 0;
+            })()}
+            averageLabel={
+              timeRange === 'yearly' ? (t("monthlyExpenses") || "Monthly Expenses")
+              : timeRange === 'monthly' ? (t("weeklyExpenses") || "Weekly Expenses")
+              : t("dailyExpenses")
+            }
             incomeTrackingDisabled={isIncomeTrackingDisabled}
           />
       )}

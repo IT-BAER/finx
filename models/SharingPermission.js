@@ -26,7 +26,7 @@ class SharingPermission {
     if (required_level === 'all') return true;
 
     const level = result.rows[0].permission_level;
-    if (level === 'readwrite') return true; // readwrite covers everything
+    if (level === 'readwrite' || level === 'read_write') return true;
 
     return level === required_level;
   }

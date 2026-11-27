@@ -74,3 +74,14 @@ test("account id param must be a positive integer string", () => {
     assert.strictEqual(accountIdParamSchema.safeParse({ id }).success, false, id);
   }
 });
+test("synced account: past months use the implied opening (synced balance minus total net)", () => {
+  const balances = [
+    { id: 1, openingBalance: 0, net: 30, balance: 500, isSynced: true, syncedBalance: 500, includeInNetWorth: true, isShared: false },
+  ];
+  const rows = [
+    { account_id: 1, month: "2026-10", net: "10" },
+    { account_id: 1, month: "2026-11", net: "20" },
+  ];
+  const out = netWorthTrend(balances, rows, ["2026-09", "2026-10", "2026-11"], 500);
+  assert.deepStrictEqual(out.map((p) => p.value), [470, 480, 500]);
+});

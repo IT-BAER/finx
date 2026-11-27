@@ -34,6 +34,8 @@ $$;
 -- carries a balance. Swap only when the source is account-like and the target is not; both or
 -- neither stay as they are. After a swap the source is the old target (never account-like),
 -- so a re-run leaves the row alone. Mirrors are server-made from an expense and never swapped.
+-- A target also counts as account-like when the user has a sources row of that name that never
+-- pays an income: the app picks income targets from the sources list, web payers come from targets.
 DO $$
 DECLARE
   n_swapped INTEGER;
@@ -54,12 +56,20 @@ BEGIN
   ) x
   WHERE x.user_id IS NOT NULL;
 
+  DROP TABLE IF EXISTS finx_account_targets;
+  CREATE TEMP TABLE finx_account_targets AS
+  SELECT user_id, lname FROM finx_account_names
+  UNION
+  SELECT s.user_id, LOWER(TRIM(s.name)) FROM sources s
+  WHERE s.user_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.source_id = s.id AND t.type = 'income');
+
   DROP TABLE IF EXISTS finx_income_swap;
   CREATE TEMP TABLE finx_income_swap AS
   SELECT t.id, t.user_id, s.name AS src_name, tg.name AS tgt_name,
          EXISTS (SELECT 1 FROM finx_account_names a
                  WHERE a.user_id = t.user_id AND a.lname = LOWER(TRIM(s.name))) AS src_acct,
-         EXISTS (SELECT 1 FROM finx_account_names a
+         EXISTS (SELECT 1 FROM finx_account_targets a
                  WHERE a.user_id = t.user_id AND a.lname = LOWER(TRIM(tg.name))) AS tgt_acct
   FROM transactions t
   JOIN sources s ON s.id = t.source_id
@@ -104,18 +114,19 @@ BEGIN
   WHERE LOWER(TRIM(rt.type)) = 'income'
     AND EXISTS (SELECT 1 FROM finx_account_names a
                 WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.source)))
-    AND EXISTS (SELECT 1 FROM finx_account_names a
+    AND EXISTS (SELECT 1 FROM finx_account_targets a
                 WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.target)));
 
   UPDATE recurring_transactions rt SET source = rt.target, target = rt.source
   WHERE LOWER(TRIM(rt.type)) = 'income'
     AND EXISTS (SELECT 1 FROM finx_account_names a
                 WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.source)))
-    AND NOT EXISTS (SELECT 1 FROM finx_account_names a
+    AND NOT EXISTS (SELECT 1 FROM finx_account_targets a
                     WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.target)));
   GET DIAGNOSTICS n_rules = ROW_COUNT;
 
   DROP TABLE finx_income_swap;
+  DROP TABLE finx_account_targets;
   DROP TABLE finx_account_names;
   RAISE NOTICE 'income side repair: % transactions swapped, % left ambiguous; % recurring rules swapped, % left ambiguous',
     n_swapped, n_ambiguous, n_rules, n_rules_ambiguous;

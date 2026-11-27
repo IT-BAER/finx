@@ -4,11 +4,14 @@
  */
 const isExcluded = (t) => t.exclude_from_reports === true || t.exclude_from_reports === 1 || t.exclude_from_reports === "true";
 
+// Rows visible only through a shared-account ledger belong to balances, never to report sums.
+const isLedgerOnly = (t) => t.ledger_only === true || t.ledger_only === 1 || t.ledger_only === "true";
+
 const typeOf = (t) => String(t.type || "").toLowerCase();
 
-export const countsAsIncome = (t) => !!t && typeOf(t) === "income" && !isExcluded(t);
+export const countsAsIncome = (t) => !!t && typeOf(t) === "income" && !isExcluded(t) && !isLedgerOnly(t);
 
-export const countsAsExpense = (t) => !!t && typeOf(t) === "expense" && !isExcluded(t);
+export const countsAsExpense = (t) => !!t && typeOf(t) === "expense" && !isExcluded(t) && !isLedgerOnly(t);
 
 const amountOf = (t) => {
   const n = parseFloat(t.amount);

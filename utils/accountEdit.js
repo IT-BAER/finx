@@ -36,13 +36,18 @@ function openingFromCurrent(current, net) {
 
 /**
  * Month-end net worth of the requester's own included accounts; the last point is the
- * displayed net worth (synced balances have no history).
+ * displayed net worth.
  * @param {{id:number, openingBalance:number, includeInNetWorth:boolean, isShared:boolean}[]} balances
  */
 function netWorthTrend(balances, monthlyRows, months, netWorth) {
   const own = balances
     .filter((b) => !b.isShared)
-    .map((b) => ({ id: b.id, opening: b.openingBalance, include: b.includeInNetWorth }));
+    .map((b) => ({
+      id: b.id,
+      // A synced balance replaces opening + net, so its past months start from the implied opening.
+      opening: b.isSynced ? b.syncedBalance - b.net : b.openingBalance,
+      include: b.includeInNetWorth,
+    }));
   const rows = monthlyRows.map((r) => ({ account_id: Number(r.account_id), month: r.month, net: Number(r.net) }));
   const values = cumulateTrend(own, rows, months);
   if (values.length > 0) values[values.length - 1] = round2(netWorth);

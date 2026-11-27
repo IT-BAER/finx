@@ -3,6 +3,7 @@ const db = require("../config/db");
 const { getAccessibleUserIds, validateAsUserId } = require("../utils/access");
 const { buildBalancesQuery } = require("../utils/accountBalance");
 const { openingFromCurrent } = require("../utils/accountEdit");
+const { renameSource } = require("../utils/accountRename");
 
 const ACCOUNT_COLS = "is_account, account_type, include_in_net_worth, is_archived, sort_order, opening_balance";
 
@@ -67,16 +68,17 @@ const getSources = async (req, res) => {
       .map((_, i) => `$${i + 1}`)
       .join(", ");
     const ownParam = `$${accessibleUserIds.length + 1}`;
-    // Dedupe by name across accessible users (own + shared). When the same
-    // name exists for multiple users, prefer the current user's own row so
-    // editing/deleting keeps working on their own entry.
+    // Dedupe by name across accessible users (own + shared), preferring the user's own row so
+    // editing/deleting keeps working; an own shadow yields to the shared account it stands for.
     const query = `
       SELECT id, name, ${ACCOUNT_COLS} FROM (
         SELECT DISTINCT ON (LOWER(TRIM(name)))
           id, TRIM(name) AS name, ${ACCOUNT_COLS}
         FROM sources
         WHERE user_id IN (${placeholders})
-        ORDER BY LOWER(TRIM(name)), (user_id = ${ownParam}) DESC, id
+        ORDER BY LOWER(TRIM(name)),
+          (user_id = ${ownParam} AND NOT finx_is_shadow_source(user_id, name, id)) DESC,
+          (user_id = ${ownParam}), id
       ) dedup
       ORDER BY LOWER(name) ASC
     `;
@@ -101,13 +103,10 @@ const updateSource = async (req, res) => {
       return res.status(400).json({ message: "Name is required" });
     }
 
-    // Check if source exists and belongs to user
-    const source = await Source.findById(id);
-    if (!source || source.user_id !== req.user.id) {
+    const updatedSource = await renameSource({ sourceId: id, userId: req.user.id, name });
+    if (!updatedSource) {
       return res.status(404).json({ message: "Source not found" });
     }
-
-    const updatedSource = await Source.update(id, name);
     res.json({
       success: true,
       source: updatedSource,

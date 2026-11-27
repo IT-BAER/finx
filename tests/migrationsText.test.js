@@ -51,3 +51,12 @@ test("025 repairs web-convention incomes and recurring rules before step (a)", (
   assert.match(sql, /UPDATE recurring_transactions/);
   assert.match(sql, /RAISE NOTICE/);
 });
+
+test("025 keeps incomes whose target is an own account row (app convention)", () => {
+  const sql = read("025-accounts.sql");
+  assert.match(sql, /CREATE TEMP TABLE finx_account_targets/);
+  const rules = sql.slice(sql.indexOf("UPDATE recurring_transactions"));
+  assert.ok(rules.includes("finx_account_targets"), "recurring rules use the target evidence");
+  assert.match(sql, /AS tgt_acct/);
+  assert.ok(sql.slice(sql.indexOf("AS src_acct"), sql.indexOf("AS tgt_acct")).includes("finx_account_targets"));
+});

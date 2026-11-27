@@ -52,3 +52,16 @@ describe("amountSign", () => {
     expect(amountSign({ type: "transfer" })).toBe("");
   });
 });
+
+describe("ledger_only rows", () => {
+  const row = { type: "expense", amount: "30.00", source_name: "Joint", ledger_only: true };
+  it("count in no report sum", () => {
+    expect(countsAsExpense(row)).toBe(false);
+    expect(countsAsIncome({ ...row, type: "income" })).toBe(false);
+    expect(sumExpense([row, { ...row, ledger_only: false }, { ...row, ledger_only: undefined }])).toBe(60);
+    expect(signedNet(row)).toBe(0);
+  });
+  it("still move the account balance", () => {
+    expect(accountDelta(row, "Joint")).toBe(-30);
+  });
+});
