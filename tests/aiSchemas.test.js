@@ -106,3 +106,13 @@ test("parseResponseSchema reads omitted optional text fields as null (model drop
   );
   assert.equal(parseResponseSchema.safeParse({ type: "expense" }).success, false);
 });
+
+test("parse and speech response schemas accept transfer with to_account", () => {
+  const { speechResponseSchema } = require("../utils/aiSchemas");
+  const p = parseResponseSchema.safeParse({ amount: 200, type: "transfer", source: "Giro", to_account: "Sparkonto" });
+  assert.equal(p.success, true);
+  assert.equal(p.data.to_account, "Sparkonto");
+  assert.equal(parseResponseSchema.safeParse({ amount: 5, type: "expense" }).data.to_account, undefined);
+  const s = speechResponseSchema.safeParse({ is_financial: true, intent: "transaction", amount: 50, type: "transfer", to_account: null });
+  assert.equal(s.success, true);
+});

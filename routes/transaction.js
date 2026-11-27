@@ -11,6 +11,8 @@ const {
   getSafeToSpend,
   getSpendingPace,
 } = require("../controllers/transactionController");
+const { bulkCategory } = require("../controllers/bulkCategoryController");
+const { bulkCategorySchema } = require("../middleware/validation/bulkCategorySchema");
 const auth = require("../middleware/auth");
 const { validateBody, validateQuery } = require("../middleware/validation");
 const {
@@ -39,6 +41,8 @@ router.get("/safe-to-spend", getSafeToSpend);
 router.get("/spending-pace", getSpendingPace);
 
 // Create transaction
+router.post("/bulk-category", validateBody(bulkCategorySchema), bulkCategory);
+
 router.post("/", validateBody(createTransactionSchema), createTransaction);
 
 // Get all transactions

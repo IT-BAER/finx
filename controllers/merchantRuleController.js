@@ -1,5 +1,9 @@
 const logger = require("../utils/logger");
 const MerchantRule = require("../models/MerchantRule");
+const db = require("../config/db");
+const { selectMatches } = require("../utils/rulePreview");
+
+const PREVIEW_LIMIT = 1000;
 
 // Get all merchant rules for the current user
 const getMerchantRules = async (req, res) => {
@@ -78,8 +82,48 @@ const importMerchantRules = async (req, res) => {
   }
 };
 
+// Past own expense/income rows this rule would re-categorise (best-rule ownership, newest first).
+const previewMerchantRule = async (req, res) => {
+  try {
+    const { key } = req.params;
+    const rules = await MerchantRule.findAllForUser(req.user.id);
+    const own = rules.find((r) => r.merchant_normalized === key);
+    if (!own) return res.status(404).json({ message: "Rule not found" });
+    if (own.category_id == null) return res.status(400).json({ code: "RULE_HAS_NO_CATEGORY" });
+
+    const { rows } = await db.query(
+      `SELECT t.id, t.date, t.amount, t.type, t.description, t.category_id,
+              c.name AS category_name, s.name AS source_name, tg.name AS target_name
+       FROM transactions t
+       LEFT JOIN categories c ON c.id = t.category_id
+       LEFT JOIN sources s ON s.id = t.source_id
+       LEFT JOIN targets tg ON tg.id = t.target_id
+       WHERE t.user_id = $1 AND t.type IN ('expense','income')
+       ORDER BY t.date DESC, t.id DESC`,
+      [req.user.id],
+    );
+    const all = selectMatches(rows, rules, key);
+    const matches = all.slice(0, PREVIEW_LIMIT).map((r) => ({
+      id: r.id,
+      date: r.date,
+      amount: r.amount,
+      type: r.type,
+      description: r.description,
+      counterparty: r.type === "expense" ? r.target_name : r.source_name,
+      category_id: r.category_id,
+      category_name: r.category_name,
+      new_category_id: r.new_category_id,
+    }));
+    res.json({ count: all.length, matches, truncated: all.length > PREVIEW_LIMIT });
+  } catch (err) {
+    logger.error("Preview merchant rule error:", err.message);
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
 module.exports = {
   getMerchantRules,
+  previewMerchantRule,
   upsertMerchantRule,
   deleteMerchantRule,
   importMerchantRules,
