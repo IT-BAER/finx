@@ -271,7 +271,7 @@ const createTransaction = async (req, res) => {
 const getTransactions = async (req, res) => {
   try {
     // Optional filter to view as a specific accessible user
-    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, source_ids, sort, order, excluded } = req.query;
+    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, category_ids, source_ids, sort, order, excluded } = req.query;
     const sourceIds = parseSourceIds(source_ids);
     const validAsUserId = await validateAsUserId(req.user.id, asUserId, "all");
 
@@ -348,7 +348,13 @@ const getTransactions = async (req, res) => {
       queryParams.push(type);
       paramIndex++;
     }
-    if (category_id) {
+    // category_ids (CSV) wins over category_id; a parent filter sends itself plus its children.
+    const categoryIds = parseSourceIds(category_ids);
+    if (categoryIds.length > 0) {
+      searchCondition += ` AND t.category_id = ANY($${paramIndex}::int[])`;
+      queryParams.push(categoryIds);
+      paramIndex++;
+    } else if (category_id) {
       const categoryIdNum = Number.parseInt(category_id, 10);
       if (Number.isInteger(categoryIdNum) && categoryIdNum > 0) {
         searchCondition += ` AND t.category_id = $${paramIndex}`;
