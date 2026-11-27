@@ -42,3 +42,12 @@ test("ledger migrations sort after 023", () => {
   assert.deepEqual(files.slice(-5), names);
   assert.equal(files[files.length - 6], "023-recurring-is-active.sql");
 });
+
+test("025 repairs web-convention incomes and recurring rules before step (a)", () => {
+  const sql = read("025-accounts.sql");
+  const repair = sql.indexOf("finx_income_swap");
+  assert.ok(repair >= 0, "repair step present");
+  assert.ok(repair < sql.indexOf("-- (a)"), "repair runs before step (a)");
+  assert.match(sql, /UPDATE recurring_transactions/);
+  assert.match(sql, /RAISE NOTICE/);
+});

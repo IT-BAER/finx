@@ -29,6 +29,98 @@ RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
   )
 $$;
 
+-- (r) Repair incomes the old web forms stored swapped (source = own account, target = payer).
+-- A name is account-like for a user when it is the source of one of that user's expenses or
+-- carries a balance. Swap only when the source is account-like and the target is not; both or
+-- neither stay as they are. After a swap the source is the old target (never account-like),
+-- so a re-run leaves the row alone. Mirrors are server-made from an expense and never swapped.
+DO $$
+DECLARE
+  n_swapped INTEGER;
+  n_ambiguous INTEGER;
+  n_rules INTEGER;
+  n_rules_ambiguous INTEGER;
+BEGIN
+  DROP TABLE IF EXISTS finx_account_names;
+  CREATE TEMP TABLE finx_account_names AS
+  SELECT DISTINCT x.user_id, LOWER(TRIM(x.name)) AS lname
+  FROM (
+    SELECT t.user_id, s.name
+    FROM transactions t JOIN sources s ON s.id = t.source_id
+    WHERE t.type = 'expense'
+    UNION ALL
+    SELECT s.user_id, s.name FROM sources s
+    WHERE s.opening_balance <> 0
+  ) x
+  WHERE x.user_id IS NOT NULL;
+
+  DROP TABLE IF EXISTS finx_income_swap;
+  CREATE TEMP TABLE finx_income_swap AS
+  SELECT t.id, t.user_id, s.name AS src_name, tg.name AS tgt_name,
+         EXISTS (SELECT 1 FROM finx_account_names a
+                 WHERE a.user_id = t.user_id AND a.lname = LOWER(TRIM(s.name))) AS src_acct,
+         EXISTS (SELECT 1 FROM finx_account_names a
+                 WHERE a.user_id = t.user_id AND a.lname = LOWER(TRIM(tg.name))) AS tgt_acct
+  FROM transactions t
+  JOIN sources s ON s.id = t.source_id
+  LEFT JOIN targets tg ON tg.id = t.target_id
+  WHERE t.type = 'income' AND t.mirrored_from_transaction_id IS NULL;
+
+  SELECT COUNT(*) INTO n_ambiguous FROM finx_income_swap WHERE src_acct AND tgt_acct;
+
+  -- The payer becomes a sources row, the account a targets row (created when missing).
+  INSERT INTO sources (user_id, name)
+  SELECT DISTINCT ON (r.user_id, LOWER(TRIM(r.tgt_name))) r.user_id, TRIM(r.tgt_name)
+  FROM finx_income_swap r
+  WHERE r.src_acct AND NOT r.tgt_acct AND r.tgt_name IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM sources s
+                    WHERE s.user_id = r.user_id AND LOWER(TRIM(s.name)) = LOWER(TRIM(r.tgt_name)))
+  ORDER BY r.user_id, LOWER(TRIM(r.tgt_name)), r.id
+  ON CONFLICT (user_id, name) DO NOTHING;
+
+  INSERT INTO targets (user_id, name)
+  SELECT DISTINCT ON (r.user_id, LOWER(TRIM(r.src_name))) r.user_id, TRIM(r.src_name)
+  FROM finx_income_swap r
+  WHERE r.src_acct AND NOT r.tgt_acct
+    AND NOT EXISTS (SELECT 1 FROM targets tg
+                    WHERE tg.user_id = r.user_id AND LOWER(TRIM(tg.name)) = LOWER(TRIM(r.src_name)))
+  ORDER BY r.user_id, LOWER(TRIM(r.src_name)), r.id
+  ON CONFLICT (user_id, name) DO NOTHING;
+
+  UPDATE transactions t SET
+    source_id = (SELECT s.id FROM sources s
+                 WHERE s.user_id = r.user_id AND LOWER(TRIM(s.name)) = LOWER(TRIM(r.tgt_name))
+                 ORDER BY s.id LIMIT 1),
+    target_id = (SELECT tg.id FROM targets tg
+                 WHERE tg.user_id = r.user_id AND LOWER(TRIM(tg.name)) = LOWER(TRIM(r.src_name))
+                 ORDER BY tg.id LIMIT 1)
+  FROM finx_income_swap r
+  WHERE t.id = r.id AND r.src_acct AND NOT r.tgt_acct;
+  GET DIAGNOSTICS n_swapped = ROW_COUNT;
+
+  -- Recurring rules store names; the web wrote income rules with the same swap.
+  SELECT COUNT(*) INTO n_rules_ambiguous
+  FROM recurring_transactions rt
+  WHERE LOWER(TRIM(rt.type)) = 'income'
+    AND EXISTS (SELECT 1 FROM finx_account_names a
+                WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.source)))
+    AND EXISTS (SELECT 1 FROM finx_account_names a
+                WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.target)));
+
+  UPDATE recurring_transactions rt SET source = rt.target, target = rt.source
+  WHERE LOWER(TRIM(rt.type)) = 'income'
+    AND EXISTS (SELECT 1 FROM finx_account_names a
+                WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.source)))
+    AND NOT EXISTS (SELECT 1 FROM finx_account_names a
+                    WHERE a.user_id = rt.user_id AND a.lname = LOWER(TRIM(rt.target)));
+  GET DIAGNOSTICS n_rules = ROW_COUNT;
+
+  DROP TABLE finx_income_swap;
+  DROP TABLE finx_account_names;
+  RAISE NOTICE 'income side repair: % transactions swapped, % left ambiguous; % recurring rules swapped, % left ambiguous',
+    n_swapped, n_ambiguous, n_rules, n_rules_ambiguous;
+END $$;
+
 -- (a) An account that so far only received income exists only as a targets row: give it a sources row.
 INSERT INTO sources (user_id, name, is_account)
 SELECT DISTINCT ON (tg.user_id, LOWER(TRIM(tg.name))) tg.user_id, tg.name, TRUE
