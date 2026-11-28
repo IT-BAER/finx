@@ -3,6 +3,7 @@ const db = require("../config/db");
 const { getAccessibleUserIds, validateAsUserId } = require("../utils/access");
 const { expensePred } = require("../utils/txnInclusion");
 const { checkMove } = require("../utils/categoryTree");
+const { dedupeCategories } = require("../utils/categoryDedupe");
 
 // Create category (per-user)
 const createCategory = async (req, res) => {
@@ -40,23 +41,14 @@ const getCategories = async (req, res) => {
     }
     // Pull all categories (optionally filtered), then dedupe by lower(name)
     const result = await db.query(
-      `SELECT c.id, TRIM(c.name) AS name, cp.parent_id
+      `SELECT c.id, TRIM(c.name) AS name, cp.parent_id,
+              EXISTS (SELECT 1 FROM category_parents pp WHERE pp.user_id = $1 AND pp.parent_id = c.id) AS is_parent
        FROM categories c
        LEFT JOIN category_parents cp ON cp.user_id = $1 AND cp.category_id = c.id
-       ${where} ORDER BY TRIM(c.name) ASC`,
+       ${where} ORDER BY TRIM(c.name) ASC, c.id ASC`,
       params,
     );
-    const seen = new Set();
-    const deduped = [];
-    for (const row of result.rows) {
-      const key = String(row.name || "").trim().toLowerCase();
-      if (!key) continue;
-      if (!seen.has(key)) {
-        seen.add(key);
-        deduped.push(row);
-      }
-    }
-    res.json({ success: true, categories: deduped });
+    res.json({ success: true, categories: dedupeCategories(result.rows) });
   } catch (err) {
     console.error("Get categories error:", err.message);
     res.status(500).json({ message: "Server error" });
