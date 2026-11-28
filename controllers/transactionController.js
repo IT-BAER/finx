@@ -970,6 +970,7 @@ const getDashboardData = async (req, res) => {
         5,
         incomeDisabled,
         hideTransfers,
+        sourceIds,
       );
       recentTransactions = recentTransactions.concat(rec);
 
@@ -977,6 +978,7 @@ const getDashboardData = async (req, res) => {
         uid,
         startDateStr,
         endDateStr,
+        sourceIds,
       );
       for (const row of ebc) {
         const key = row.category_name;
@@ -988,6 +990,7 @@ const getDashboardData = async (req, res) => {
         uid,
         startDateStr,
         endDateStr,
+        sourceIds,
       );
       weeklyExpensesTotals.total_expenses += Number(dwe.total_expenses || 0);
       // days_with_expenses across users isn't straightforward; we keep max to avoid inflation
@@ -1000,6 +1003,7 @@ const getDashboardData = async (req, res) => {
         uid,
         startDateStr,
         endDateStr,
+        sourceIds,
       );
       for (const row of de) {
         const key = String(row.date);
@@ -1012,6 +1016,7 @@ const getDashboardData = async (req, res) => {
           uid,
           startDateStr,
           endDateStr,
+          sourceIds,
         );
         for (const row of ibd) {
           const key = String(row.date);

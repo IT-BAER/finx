@@ -255,6 +255,7 @@ class Transaction {
     limit = 5,
     isIncomeTrackingDisabled = false,
     hideTransfers = false,
+    sourceIds = [],
   ) {
     let query = `
       SELECT t.*, c.name as category_name, s.name as source_name, tg.name as target_name
@@ -279,6 +280,12 @@ class Transaction {
       values.push(startDate, endDate);
     }
 
+    const srcFilter = buildSourceFilterClause(sourceIds, values.length + 1, "t");
+    if (srcFilter.clause) {
+      query += ` AND ${srcFilter.clause}`;
+      values.push(...srcFilter.values);
+    }
+
     query += `
       ORDER BY t.date DESC, t.id DESC
       LIMIT $${values.length + 1};
@@ -293,6 +300,7 @@ class Transaction {
     user_id,
     startDate = null,
     endDate = null,
+    sourceIds = [],
   ) {
     let query = `
       SELECT
@@ -308,6 +316,14 @@ class Transaction {
     if (startDate && endDate) {
       query += ` AND t.date >= $2 AND t.date <= $3`;
       values.push(startDate, endDate);
+    }
+
+    // Match the source filter getSummary applies, so the donut and the KPI agree under an
+    // account filter. Query aliases transactions as "t".
+    const srcFilter = buildSourceFilterClause(sourceIds, values.length + 1, "t");
+    if (srcFilter.clause) {
+      query += ` AND ${srcFilter.clause}`;
+      values.push(...srcFilter.values);
     }
 
     query += `
@@ -371,131 +387,79 @@ class Transaction {
     return result.rows;
   }
 
-  // Get total expenses for a date range
-  static async getWeeklyExpenses(user_id, startDate = null, endDate = null) {
-    let query;
+  // Date series for the per-day dashboard queries: the given range, else the last 7 days.
+  // The source filter goes into the LEFT JOIN so days without matching rows stay at 0.
+  static dateSeriesParts(user_id, startDate, endDate, sourceIds) {
     const values = [user_id];
-
+    let series = `generate_series(CURRENT_DATE - INTERVAL '6 days', CURRENT_DATE, '1 day'::interval)::date`;
     if (startDate && endDate) {
-      // Use provided date range
-      query = `
-        WITH date_series AS (
-          SELECT generate_series($2::date, $3::date, '1 day'::interval)::date AS date
-        )
-        SELECT
-          COALESCE(SUM(t.amount), 0) as total_expenses,
-          COUNT(DISTINCT t.date) as days_with_expenses
-        FROM date_series ds
-        LEFT JOIN transactions t ON ds.date = t.date
-          AND t.user_id = $1
-          AND ${expensePred("t")};
-      `;
+      series = `generate_series($2::date, $3::date, '1 day'::interval)::date`;
       values.push(startDate, endDate);
-    } else {
-      // Default to current week (exactly 7 days with current day as latest)
-      query = `
-        WITH date_series AS (
-          SELECT generate_series(
-            CURRENT_DATE - INTERVAL '6 days',
-            CURRENT_DATE,
-            '1 day'::interval
-          )::date AS date
-        )
-        SELECT
-          COALESCE(SUM(t.amount), 0) as total_expenses,
-          COUNT(DISTINCT t.date) as days_with_expenses
-        FROM date_series ds
-        LEFT JOIN transactions t ON ds.date = t.date
-          AND t.user_id = $1
-          AND ${expensePred("t")};
-      `;
     }
+    const srcFilter = buildSourceFilterClause(sourceIds, values.length + 1, "t");
+    values.push(...srcFilter.values);
+    return { values, series, src: srcFilter.clause ? `AND ${srcFilter.clause}` : "" };
+  }
 
+  // Get total expenses for a date range
+  static async getWeeklyExpenses(user_id, startDate = null, endDate = null, sourceIds = []) {
+    const { values, series, src } = Transaction.dateSeriesParts(user_id, startDate, endDate, sourceIds);
+    const query = `
+      WITH date_series AS (SELECT ${series} AS date)
+      SELECT
+        COALESCE(SUM(t.amount), 0) as total_expenses,
+        COUNT(DISTINCT t.date) as days_with_expenses
+      FROM date_series ds
+      LEFT JOIN transactions t ON ds.date = t.date
+        AND t.user_id = $1
+        AND ${expensePred("t")}
+        ${src};
+    `;
     const result = await db.query(query, values);
     return result.rows[0];
   }
 
   // Get daily expenses for a date range
-  static async getDailyExpenses(user_id, startDate = null, endDate = null) {
-    let query;
-    const values = [user_id];
-
-    if (startDate && endDate) {
-      // Use provided date range
-      query = `
-        WITH date_series AS (
-          SELECT generate_series($2::date, $3::date, '1 day'::interval)::date AS date
-        )
-        SELECT
-          ds.date,
-          COALESCE(SUM(t.amount), 0) as total
-        FROM date_series ds
-        LEFT JOIN transactions t ON ds.date = t.date
-          AND t.user_id = $1
-          AND ${expensePred("t")}
-        GROUP BY ds.date
-        ORDER BY ds.date;
-      `;
-      values.push(startDate, endDate);
-    } else {
-      // Default to current week (exactly 7 days with current day as latest)
-      query = `
-        WITH date_series AS (
-          SELECT generate_series(
-            CURRENT_DATE - INTERVAL '6 days',
-            CURRENT_DATE,
-            '1 day'::interval
-          )::date AS date
-        )
-        SELECT
-          ds.date,
-          COALESCE(SUM(t.amount), 0) as total
-        FROM date_series ds
-        LEFT JOIN transactions t ON ds.date = t.date
-          AND t.user_id = $1
-          AND ${expensePred("t")}
-        GROUP BY ds.date
-        ORDER BY ds.date;
-      `;
-    }
-
+  static async getDailyExpenses(user_id, startDate = null, endDate = null, sourceIds = []) {
+    const { values, series, src } = Transaction.dateSeriesParts(user_id, startDate, endDate, sourceIds);
+    const query = `
+      WITH date_series AS (SELECT ${series} AS date)
+      SELECT
+        ds.date,
+        COALESCE(SUM(t.amount), 0) as total
+      FROM date_series ds
+      LEFT JOIN transactions t ON ds.date = t.date
+        AND t.user_id = $1
+        AND ${expensePred("t")}
+        ${src}
+      GROUP BY ds.date
+      ORDER BY ds.date;
+    `;
     const result = await db.query(query, values);
     return result.rows;
   }
 
   // Get income by date for a date range
-  static async getIncomeByDate(user_id, startDate = null, endDate = null) {
-    let query;
+  static async getIncomeByDate(user_id, startDate = null, endDate = null, sourceIds = []) {
     const values = [user_id];
-
+    let range = `AND date >= CURRENT_DATE - INTERVAL '6 days' AND date <= CURRENT_DATE`;
     if (startDate && endDate) {
-      // Use provided date range
-      query = `
-        SELECT
-          date,
-          SUM(amount) as total
-        FROM transactions
-        WHERE user_id = $1 AND ${incomePred("")}
-          AND date >= $2 AND date <= $3
-        GROUP BY date
-        ORDER BY date;
-      `;
+      range = `AND date >= $2 AND date <= $3`;
       values.push(startDate, endDate);
-    } else {
-      // Default to current week
-      query = `
-        SELECT
-          date,
-          SUM(amount) as total
-        FROM transactions
-        WHERE user_id = $1 AND ${incomePred("")}
-          AND date >= CURRENT_DATE - INTERVAL '6 days'
-          AND date <= CURRENT_DATE
-        GROUP BY date
-        ORDER BY date;
-      `;
     }
-
+    const srcFilter = buildSourceFilterClause(sourceIds, values.length + 1, "");
+    values.push(...srcFilter.values);
+    const query = `
+      SELECT
+        date,
+        SUM(amount) as total
+      FROM transactions
+      WHERE user_id = $1 AND ${incomePred("")}
+        ${range}
+        ${srcFilter.clause ? `AND ${srcFilter.clause}` : ""}
+      GROUP BY date
+      ORDER BY date;
+    `;
     const result = await db.query(query, values);
     return result.rows;
   }
