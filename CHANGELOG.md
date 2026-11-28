@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file.
 - **Subcategories.** One level of per-user parent links over the global categories (`PUT /api/categories/:id/parent`), roll-ups in reports, and a `category_ids` filter that expands a parent to its children.
 - **Apply rules to past transactions.** `POST /api/merchant-rules/:key/preview` lists matching transactions; `POST /api/transactions/bulk-category` sets the category on the selected ones.
 - **Web app.** Transfer type and exclude flag in the transaction form, an Accounts page with net worth, a category tree editor and a Rules page with apply to past transactions.
+- **Backup before migrations.** When an update brings new migrations for an existing database, `scripts/migrate-db.js` first writes `backups/pre-migrate-<first migration>-<time>.dump` (pg_dump custom format, file mode 0600). `MIGRATE_BACKUP`: `auto` (default) continues with a warning when `pg_dump` is missing or fails, `required` stops the migration, `off` skips the backup. Old dumps are not deleted automatically.
 - `GET /api/health` reports `apiVersion: 3` and the capabilities `transfers`, `excludeFromReports`, `accounts`, `subcategories` and `ruleApply`.
 
 ### Changed

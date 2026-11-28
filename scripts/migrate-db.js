@@ -3,6 +3,7 @@ const { Pool } = require("pg");
 const fs = require("fs").promises;
 const path = require("path");
 require("dotenv").config();
+const { backupMode, backupPlan, runBackup } = require("../utils/migrationBackup");
 
 // Database connection
 const pool = new Pool({
@@ -55,6 +56,9 @@ async function runMigrations() {
       "SELECT name FROM migrations",
     );
     const ranMigrations = ranMigrationsResult.rows.map((row) => row.name);
+
+    const plan = backupPlan(migrationFiles, ranMigrations, backupMode(process.env.MIGRATE_BACKUP), path.join(__dirname, ".."), new Date());
+    await runBackup(plan);
 
     // Run each migration
     for (const file of migrationFiles) {

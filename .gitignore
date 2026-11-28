@@ -106,3 +106,6 @@ nul
 ASSETS
 context.md
 CLAUDE.md
+
+# pre-migration pg_dump files (scripts/migrate-db.js)
+/backups/
