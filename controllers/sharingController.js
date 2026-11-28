@@ -1,9 +1,7 @@
 const SharingPermission = require("../models/SharingPermission");
 const User = require("../models/User");
 const db = require("../config/db");
-
-const normalizePermissionLevel = (permissionLevel) =>
-  permissionLevel === "read_write" ? "readwrite" : permissionLevel;
+const { normalizePermissionLevel } = require("../utils/permissionLevel");
 
 // Get my share code
 const getMyShareCode = async (req, res) => {

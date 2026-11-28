@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS sources (
     name VARCHAR(100) NOT NULL,
     is_sample BOOLEAN DEFAULT FALSE,
     opening_balance NUMERIC(14,2) NOT NULL DEFAULT 0,
+    is_account BOOLEAN NOT NULL DEFAULT FALSE,
+    account_type VARCHAR(10) NOT NULL DEFAULT 'bank',
+    include_in_net_worth BOOLEAN NOT NULL DEFAULT TRUE,
+    is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    CONSTRAINT sources_account_type_check
+      CHECK (account_type IN ('cash', 'bank', 'card', 'savings', 'loan', 'other')),
     UNIQUE(user_id, name)
 );
 
@@ -100,12 +107,13 @@ CREATE TABLE IF NOT EXISTS transactions (
     source_id INTEGER REFERENCES sources(id),
     target_id INTEGER REFERENCES targets(id),
     amount NUMERIC(10, 2) NOT NULL,
-    type VARCHAR(10) CHECK (type IN ('income', 'expense')) NOT NULL,
+    type VARCHAR(10) NOT NULL CONSTRAINT transactions_type_check CHECK (type IN ('income', 'expense', 'transfer')),
     description TEXT,
     date DATE DEFAULT CURRENT_DATE,
     is_sample BOOLEAN DEFAULT FALSE,
     recurring_transaction_id INTEGER,
-    mirrored_from_transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL
+    mirrored_from_transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    exclude_from_reports BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 -- Sharing permissions table (consolidated latest schema: no can_view_* booleans)
@@ -324,6 +332,17 @@ CREATE TABLE IF NOT EXISTS merchant_rules (
     UNIQUE (user_id, merchant_normalized)
 );
 CREATE INDEX IF NOT EXISTS idx_merchant_rules_user ON merchant_rules(user_id);
+
+-- Per-user one-level category tree (aligns with migration 027 for upgrades)
+CREATE TABLE IF NOT EXISTS category_parents (
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    parent_id   INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, category_id),
+    CONSTRAINT category_parents_not_self CHECK (category_id <> parent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_category_parents_parent ON category_parents (user_id, parent_id);
 
 -- Sample data now handled exclusively by init-db.js
 -- All data initialization moved to init-db.js

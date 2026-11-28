@@ -3,6 +3,7 @@ const {
   upsertMerchantRule,
   deleteMerchantRule,
   importMerchantRules,
+  previewMerchantRule,
 } = require("../controllers/merchantRuleController");
 const auth = require("../middleware/auth");
 const { validateBody, validateParams } = require("../middleware/validation");
@@ -21,6 +22,7 @@ router.use(auth);
 router.get("/", getMerchantRules);
 router.put("/:key", validateParams(merchantRuleKeyParamSchema), validateBody(merchantRuleBodySchema), upsertMerchantRule);
 router.delete("/:key", validateParams(merchantRuleKeyParamSchema), deleteMerchantRule);
+router.post("/:key/preview", validateParams(merchantRuleKeyParamSchema), previewMerchantRule);
 router.post("/import", validateBody(merchantRuleImportSchema), importMerchantRules);
 
 module.exports = router;

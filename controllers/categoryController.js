@@ -1,6 +1,8 @@
 const Category = require("../models/Category");
 const db = require("../config/db");
 const { getAccessibleUserIds, validateAsUserId } = require("../utils/access");
+const { expensePred } = require("../utils/txnInclusion");
+const { checkMove } = require("../utils/categoryTree");
 
 // Create category (per-user)
 const createCategory = async (req, res) => {
@@ -30,15 +32,18 @@ const createCategory = async (req, res) => {
 const getCategories = async (req, res) => {
   try {
     const { q } = req.query;
-    const params = [];
+    const params = [req.user.id];
     let where = "";
     if (q && q.trim()) {
       params.push(`%${q.trim()}%`);
-      where = `WHERE name ILIKE $1`;
+      where = `WHERE c.name ILIKE $2`;
     }
     // Pull all categories (optionally filtered), then dedupe by lower(name)
     const result = await db.query(
-      `SELECT id, TRIM(name) AS name FROM categories ${where} ORDER BY TRIM(name) ASC`,
+      `SELECT c.id, TRIM(c.name) AS name, cp.parent_id
+       FROM categories c
+       LEFT JOIN category_parents cp ON cp.user_id = $1 AND cp.category_id = c.id
+       ${where} ORDER BY TRIM(c.name) ASC`,
       params,
     );
     const seen = new Set();
@@ -54,6 +59,38 @@ const getCategories = async (req, res) => {
     res.json({ success: true, categories: deduped });
   } catch (err) {
     console.error("Get categories error:", err.message);
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
+// Set or clear this user's parent link for a category (one-level tree)
+const setParent = async (req, res) => {
+  try {
+    const childId = req.params.id;
+    const parentId = req.body.parent_id;
+    const userId = req.user.id;
+    const ids = parentId == null ? [childId] : [childId, parentId];
+    const found = await db.query(`SELECT id FROM categories WHERE id = ANY($1::int[])`, [ids]);
+    const known = new Set(found.rows.map((r) => r.id));
+    const linkRows = await db.query(
+      `SELECT category_id, parent_id FROM category_parents WHERE user_id = $1`,
+      [userId],
+    );
+    const links = new Map(linkRows.rows.map((r) => [r.category_id, r.parent_id]));
+    const err = checkMove(links, childId, parentId, (id) => known.has(id));
+    if (err) return res.status(err.status).json({ error: err.code, code: err.code });
+    if (parentId == null) {
+      await db.query(`DELETE FROM category_parents WHERE user_id = $1 AND category_id = $2`, [userId, childId]);
+    } else {
+      await db.query(
+        `INSERT INTO category_parents (user_id, category_id, parent_id) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, category_id) DO UPDATE SET parent_id = EXCLUDED.parent_id, updated_at = NOW()`,
+        [userId, childId, parentId],
+      );
+    }
+    res.json({ category_id: childId, parent_id: parentId == null ? null : parentId });
+  } catch (err) {
+    logger.error("Set category parent error:", err.message);
     res.status(500).json({ message: "Server error" });
   }
 };
@@ -118,7 +155,7 @@ const getBudgetProgress = async (req, res) => {
     const result = await db.query(
       `SELECT 
         c.id, c.name, c.budget_limit,
-        COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS spent
+        COALESCE(SUM(CASE WHEN ${expensePred("t")} THEN t.amount ELSE 0 END), 0) AS spent
       FROM categories c
       LEFT JOIN transactions t ON t.category_id = c.id 
         AND t.user_id = $1 
@@ -167,6 +204,7 @@ const getBudgetProgress = async (req, res) => {
 module.exports = {
   createCategory,
   getCategories,
+  setParent,
   updateCategory,
   deleteCategory,
   getBudgetProgress,

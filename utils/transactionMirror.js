@@ -154,6 +154,7 @@ async function createMirror(originalTxn, { categoryName, sourceName, targetName 
       originalTxn.date,
       null, // recurring_transaction_id
       originalTxn.id, // mirrored_from_transaction_id
+      originalTxn.exclude_from_reports === true,
     );
     return { ownerUserId, mirror };
   } catch (err) {

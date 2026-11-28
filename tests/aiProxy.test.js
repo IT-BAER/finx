@@ -111,3 +111,12 @@ test("RECEIPT_OCR prompt takes the total due, not cash tendered or change", asyn
     if (prevKey === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = prevKey;
   }
 });
+
+test("parse prompts define transfer as own-account moves only", () => {
+  const outs = [buildPromptFor("NOTIFICATION_PARSE", { title: "t", body: "b" }), buildPromptFor("SPEECH_PARSE", { text: "x" })];
+  for (const out of outs) {
+    assert.match(out, /transfer/);
+    assert.match(out, /to_account/);
+    assert.match(out, /NEVER a transfer/);
+  }
+});

@@ -1,6 +1,8 @@
 const db = require("../config/db");
 const RecurringTransaction = require("../models/RecurringTransaction");
 const Transaction = require("../models/Transaction");
+const { ensureAccount } = require("../utils/ensureAccount");
+const { isTransfer, accountSides } = require("../utils/transferRules");
 
 /**
  * Compute the next occurrence date for a recurring entry based on recurrence_type and interval
@@ -132,8 +134,9 @@ async function processRecurringJobs(app = null) {
 
         // Create a new transaction record for this occurrence
         // Handle category: verify it exists and is valid for this user
+        const sides = accountSides(r.type);
         let category_id = null;
-        if (r.category_id) {
+        if (r.category_id && !isTransfer(r.type)) {
           const categoryResult = await db.query(
             "SELECT id FROM categories WHERE id = $1 AND user_id = $2 LIMIT 1",
             [r.category_id, r.user_id],
@@ -150,7 +153,10 @@ async function processRecurringJobs(app = null) {
 
         // Handle source: look up or create from name
         let source_id = null;
-        if (r.source) {
+        if (r.source && sides.source) {
+          // From-side of an expense or transfer is an own account.
+          source_id = await ensureAccount(r.user_id, r.source, db);
+        } else if (r.source) {
           const sourceResult = await db.query(
             "SELECT id FROM sources WHERE user_id = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1",
             [r.user_id, r.source],
@@ -182,6 +188,7 @@ async function processRecurringJobs(app = null) {
             );
             target_id = newTarget.rows[0].id;
           }
+          if (sides.target) await ensureAccount(r.user_id, r.target, db);
         }
 
         const created = await Transaction.create(

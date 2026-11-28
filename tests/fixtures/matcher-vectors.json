@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "normalize": [
+    ["JuiceBox GmbH", "juicebox"], ["Spotify AB", "spotify"], ["IKEA Deutschland GmbH & Co. KG", "ikea deutschland"],
+    ["STARBUCKS #1234", "starbucks"], ["Lidl Dienstleistung GmbH", "lidl dienstleistung"], [null, ""], ["   ", ""]
+  ],
+  "normalizeLength": [ ["Vendor + 200 x", 100], ["99 a + space + 50 b", 99] ],
+  "normalizeUnicode": [
+    ["Bäckerei Müller GmbH #77", "bäckerei müller"], ["Café 12345 Berlin", "café berlin"],
+    ["Café12345 Berlin", "café12345 berlin"], ["Äpos Shop", "äpos shop"], ["Shop pos", "shop"]
+  ],
+  "findRule": [
+    { "key": "steam", "haystack": "steam games store", "rules": ["steam games","steam"], "expect": "steam" },
+    { "key": "x", "haystack": "Paid at STEAM GAMES STORE", "rules": ["steam","steam games",""], "expect": "steam games" },
+    { "key": "", "haystack": "aldi", "rules": ["rewe"], "expect": null }
+  ]
+}

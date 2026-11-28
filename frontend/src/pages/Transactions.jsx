@@ -10,7 +10,21 @@ import { motionTheme } from "../utils/motionTheme";
 import useOfflineAPI from "../hooks/useOfflineAPI.js";
 import Input from "../components/Input.jsx";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage";
-import { useInfiniteTransactions, useDeleteTransaction } from "../hooks/useQueries";
+import { useInfiniteTransactions, useDeleteTransaction, useCategories } from "../hooks/useQueries";
+import { groupedCategoryOptions, expandCategoryFilter } from "../utils/categoryTree";
+import { isTransfer, isExcludedRow, amountSign } from "../utils/txnInclusion";
+
+// Eye-off marker for rows excluded from reports and budget.
+const ExcludedMarker = ({ label }) => (
+  <svg className="inline-block w-3.5 h-3.5 mr-1 align-[-2px] text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24" role="img" aria-label={label}>
+    <title>{label}</title>
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+  </svg>
+);
+
+// Amount colour: transfers neutral, excluded rows dimmed.
+const amountClass = (tx) =>
+  `${isTransfer(tx) ? "text-app" : tx.type === "income" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}${isExcludedRow(tx) ? " opacity-50" : ""}`;
 
 import Card from "../components/Card";
 import { categoryChipStyle } from "../utils/categoryColors.js";
@@ -32,21 +46,11 @@ const Transactions = () => {
   // React Query mutation for delete
   const deleteTransactionMutation = useDeleteTransaction();
 
-  // Helper function to get display source and target for transactions
-  // For income transactions, we need to swap them for correct semantic display
-  const getDisplaySourceTarget = (transaction) => {
-    if (transaction.type === "income") {
-      return {
-        displaySource: transaction.target_name || transaction.target,
-        displayTarget: transaction.source_name || transaction.source,
-      };
-    } else {
-      return {
-        displaySource: transaction.source_name || transaction.source,
-        displayTarget: transaction.target_name || transaction.target,
-      };
-    }
-  };
+  // Flow line "source -> target": backend sides read the same for every type (income: payer -> account).
+  const getDisplaySourceTarget = (transaction) => ({
+    displaySource: transaction.source_name || transaction.source,
+    displayTarget: transaction.target_name || transaction.target,
+  });
 
   // State for infinite scrolling
   const [rawTransactions, setRawTransactions] = useState([]);
@@ -64,6 +68,13 @@ const Transactions = () => {
   const [searchInput, setSearchInput] = useState(initialQ);
   const [debouncedQuery, setDebouncedQuery] = useState(initialQ);
   const debounceTimerRef = useRef(null);
+
+  // List filters, sent to GET /transactions as type / excluded / category_id(s).
+  const [typeFilter, setTypeFilter] = useState(""); // "" = all, "income", "expense", "transfer"
+  const [excludedFilter, setExcludedFilter] = useState("show"); // show | hide | only
+  const [categoryFilter, setCategoryFilter] = useState(""); // category id; a parent includes its children
+  const { data: categoriesData } = useCategories();
+  const categoryList = Array.isArray(categoriesData) ? categoriesData : categoriesData?.categories || [];
 
   // Process transactions with permission flags
   const transactions = useMemo(() => {
@@ -130,7 +141,7 @@ const Transactions = () => {
       // No search query - load normal paginated results
       loadTransactions(0, false, pageSize);
     }
-  }, [debouncedQuery, pageSize]);
+  }, [debouncedQuery, pageSize, typeFilter, excludedFilter, categoryFilter]);
 
   // Build a lightweight search index and filter across columns
   const filteredTransactions = useMemo(() => {
@@ -166,7 +177,7 @@ const Transactions = () => {
       let amountPretty = "";
       try {
         amountPretty = normalize(
-          `${tx.type === "income" ? "+" : "-"}${formatCurrency(
+          `${amountSign(tx)}${formatCurrency(
             parseFloat(tx.amount || 0),
           )}`,
         );
@@ -197,6 +208,17 @@ const Transactions = () => {
       }
       const requestedLimit = overrideLimit ?? pageSize;
       const params = { limit: requestedLimit, offset: offsetValue, pageOnly: true };
+      if (typeFilter) {
+        params.type = typeFilter;
+      }
+      if (excludedFilter !== "show") {
+        params.excluded = excludedFilter;
+      }
+      if (categoryFilter) {
+        const ids = expandCategoryFilter([categoryFilter], categoryList);
+        if (ids.length === 1) params.category_id = ids[0];
+        else params.category_ids = ids.join(",");
+      }
       // Add search query to server request if provided
       if (searchQuery) {
         params.q = searchQuery;
@@ -616,6 +638,28 @@ const Transactions = () => {
           </div>
         </motion.div>
 
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          <select aria-label={t("type")} className="form-select text-sm w-auto" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+            <option value="">{t("allTypes")}</option>
+            <option value="income">{t("income")}</option>
+            <option value="expense">{t("expense")}</option>
+            <option value="transfer">{t("transfer")}</option>
+          </select>
+          <select aria-label={t("excludedFilter")} className="form-select text-sm w-auto" value={excludedFilter} onChange={(e) => setExcludedFilter(e.target.value)}>
+            <option value="show">{t("excludedFilter")}: {t("excludedShow")}</option>
+            <option value="hide">{t("excludedFilter")}: {t("excludedHide")}</option>
+            <option value="only">{t("excludedFilter")}: {t("excludedOnly")}</option>
+          </select>
+          <select aria-label={t("categoryFilterLabel")} className="form-select text-sm w-auto" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+            <option value="">{t("allCategories")}</option>
+            {groupedCategoryOptions(categoryList).map((o) => (
+              <option key={o.id} value={String(o.id)}>
+                {o.depth ? `  ${o.label}` : o.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <AnimatedSection delay={0.2}>
           {isSearching && filteredTransactions.length === 0 ? (
             <Card>
@@ -755,8 +799,10 @@ const Transactions = () => {
                                                 transaction.category,
                                             )}
                                           >
-                                            {transaction.category_name ||
-                                              transaction.category}
+                                            {isTransfer(transaction)
+                                              ? t("transfer")
+                                              : transaction.category_name ||
+                                                transaction.category}
                                           </span>
                                           {transaction._isOffline && (
                                             <div className="flex items-center text-xs text-amber-600 dark:text-amber-400">
@@ -788,12 +834,10 @@ const Transactions = () => {
                                           />
                                         )}
                                         <div
-                                          className={`font-medium whitespace-nowrap ${transaction.type === "income"
-                                              ? "text-green-600 dark:text-green-400"
-                                              : "text-red-600 dark:text-red-400"
-                                            }`}
+                                          className={`font-medium whitespace-nowrap ${amountClass(transaction)}`}
                                         >
-                                          {transaction.type === "income" ? "+" : "-"}
+                                          {isExcludedRow(transaction) && <ExcludedMarker label={t("excludedFromReports")} />}
+                                          {amountSign(transaction)}
                                           {formatCurrency(parseFloat(transaction.amount))}
                                         </div>
                                       </div>
@@ -980,16 +1024,16 @@ const Transactions = () => {
                                       transaction.category_name || transaction.category,
                                     )}
                                   >
-                                    {transaction.category_name || transaction.category}
+                                    {isTransfer(transaction)
+                                      ? t("transfer")
+                                      : transaction.category_name || transaction.category}
                                   </span>
                                 </td>
                                 <td
-                                  className={`px-6 py-4 whitespace-nowrap text-sm font-medium ${transaction.type === "income"
-                                      ? "text-green-600 dark:text-green-400"
-                                      : "text-red-600 dark:text-red-400"
-                                    }`}
+                                  className={`px-6 py-4 whitespace-nowrap text-sm font-medium ${amountClass(transaction)}`}
                                 >
-                                  {transaction.type === "income" ? "+" : "-"}
+                                  {isExcludedRow(transaction) && <ExcludedMarker label={t("excludedFromReports")} />}
+                                  {amountSign(transaction)}
                                   {formatCurrency(parseFloat(transaction.amount))}
                                 </td>
                                 <td className="px-6 py-4 text-right align-middle">

@@ -9,6 +9,14 @@ const { createMirror, syncMirrorOnUpdate, deleteMirror } = require("../utils/tra
 const { parseSourceIds, buildSourceFilterClause } = require("../utils/sourceFilter");
 const { buildBalancesQuery, rowToBalance, sumTotal } = require("../utils/accountBalance");
 const { buildTransactionOrderBy } = require("../utils/transactionSort");
+const { incomePred, expensePred } = require("../utils/txnInclusion");
+const { hidesTransfers, transferVisibilityClause } = require("../middleware/clientFeatures");
+const { isTransfer, validateTransfer, transferWriteConflict, reportFields, accountSides } = require("../utils/transferRules");
+const { ensureAccount } = require("../utils/ensureAccount");
+const { LEDGER_SCOPE_CTE, ledgerVisibleClause, ledgerAccountFilterClause, ledgerOwnerClause } = require("../utils/ledgerScope");
+const { buildShareVisibilityClause, isLedgerOnly, shareFilterAdmits } = require("../utils/shareVisibility");
+
+const sendRuleError = (res, err) => res.status(err.status).json({ error: err.error, code: err.code });
 
 // Create transaction
 const createTransaction = async (req, res) => {
@@ -23,6 +31,7 @@ const createTransaction = async (req, res) => {
       description,
       date,
       _tempId,
+      exclude_from_reports,
       ...rest
     } = req.body;
 
@@ -31,11 +40,18 @@ const createTransaction = async (req, res) => {
       return res.status(400).json({ message: "Amount and type are required" });
     }
 
+    const conflict = transferWriteConflict({ hidesTransfers: hidesTransfers(req), storedType: null, newType: type });
+    if (conflict) return sendRuleError(res, conflict);
+    const transferError = validateTransfer({ type, source, target });
+    if (transferError) return sendRuleError(res, transferError);
+    const sides = accountSides(type);
+
     // Normalize incoming strings
     const norm = (s) => (s == null ? null : String(s).trim());
     const normLower = (s) => (s == null ? null : String(s).trim().toLowerCase());
 
-    const inCategory = norm(category);
+    // A transfer never carries a category, so none is looked up or created for it.
+    const inCategory = isTransfer(type) ? null : norm(category);
     const inSource = norm(source);
     const inTarget = norm(target);
 
@@ -63,7 +79,7 @@ const createTransaction = async (req, res) => {
         console.error("Category handling error:", err);
         return res.status(500).json({ message: "Failed to process category" });
       }
-    } else if (category_id != null) {
+    } else if (category_id != null && !isTransfer(type)) {
       // Native clients send the category as a numeric id (names are display-only).
       // Accept the id directly when it refers to an existing category.
       const idNum = Number(category_id);
@@ -83,7 +99,10 @@ const createTransaction = async (req, res) => {
     let source_id = null;
     let target_id = null;
 
-    if (inSource) {
+    if (inSource && sides.source) {
+      // The from-side of an expense or transfer is an own account (promoted, never demoted).
+      source_id = await ensureAccount(req.user.id, inSource, db);
+    } else if (inSource) {
       // Try to find existing source
       const sourceResult = await db.query(
         "SELECT id FROM sources WHERE user_id = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1",
@@ -119,9 +138,16 @@ const createTransaction = async (req, res) => {
         );
         target_id = newTarget.rows[0].id;
       }
+      // The to-side of an income or transfer is an own account: keep a same-named sources row.
+      if (sides.target) await ensureAccount(req.user.id, inTarget, db);
     }
 
     const transactionType = type === "Withdrawal" ? "expense" : type;
+    const stored = reportFields({
+      type: transactionType,
+      categoryId,
+      excludeFromReports: exclude_from_reports === true,
+    });
 
     // Duplicate detection: same user, date, amount, type, description (case-insensitive), category name, source name, target name
     const dupQuery = `
@@ -163,13 +189,16 @@ const createTransaction = async (req, res) => {
 
     const transaction = await Transaction.create(
       req.user.id,
-      categoryId,
+      stored.categoryId,
       source_id,
       target_id,
       amount,
       transactionType,
       description,
       date || new Date(),
+      null,
+      null,
+      stored.excludeFromReports,
     );
 
     res.status(201).json({
@@ -243,7 +272,7 @@ const createTransaction = async (req, res) => {
 const getTransactions = async (req, res) => {
   try {
     // Optional filter to view as a specific accessible user
-    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, source_ids, sort, order } = req.query;
+    const { asUserId, limit, offset, q, startDate, endDate, type, category_id, category_ids, source_ids, sort, order, excluded } = req.query;
     const sourceIds = parseSourceIds(source_ids);
     const validAsUserId = await validateAsUserId(req.user.id, asUserId, "all");
 
@@ -254,38 +283,20 @@ const getTransactions = async (req, res) => {
     // Normalize search query for case-insensitive, accent-insensitive search
     const searchQuery = q ? q.trim() : null;
 
-    if (validAsUserId) {
-      // If a specific accessible user is requested, respect sharing permissions at row level
-      const allTransactions = await Transaction.findByUserIdWithSharing(
-        validAsUserId,
-        req.user.id,
-      );
-      const total = allTransactions.length;
-      const transactions = allTransactions.slice(offsetNum, offsetNum + limitNum);
-      const hasMore = offsetNum + transactions.length < total;
-      return res.json({
-        success: true,
-        transactions,
-        pagination: { limit: limitNum, offset: offsetNum, total, hasMore },
-      });
-    }
-
-    // Otherwise, return all accessible data (mine + any shared to me) with pagination
-    let accessibleUserIds = await getAccessibleUserIds(req.user.id, "all");
-    // Safety guard: always include requester to avoid empty IN ()
-    if (!Array.isArray(accessibleUserIds) || accessibleUserIds.length === 0) {
-      accessibleUserIds = [req.user.id];
-    }
-
-    // Build a single query to fetch transactions for all accessible users
-    const placeholders = accessibleUserIds
-      .map((_, i) => `$${i + 1}`)
-      .join(", ");
+    // All accessible data (mine + any shared to me) with pagination; asUserId narrows it to one owner's side.
+    // Share source filters are enforced in SQL so the page, its count and its totals see one set.
+    const sharesRes = await db.query(
+      "SELECT owner_user_id, source_filter FROM sharing_permissions WHERE shared_with_user_id = $1",
+      [req.user.id],
+    );
+    // $1 = requester (own rows + ledger scope), then the share visibility params, then the filter params.
+    const shareVis = buildShareVisibilityClause(sharesRes.rows, 2, { requesterIndex: 1, requesterId: req.user.id });
+    const baseParams = [req.user.id, ...shareVis.values];
 
     // Build search condition if search query is provided
     let searchCondition = "";
-    let queryParams = [...accessibleUserIds];
-    let paramIndex = accessibleUserIds.length + 1;
+    let queryParams = [...baseParams];
+    let paramIndex = baseParams.length + 1;
 
     if (searchQuery) {
       // Search across description, category name, source name, target name, and amount
@@ -317,7 +328,13 @@ const getTransactions = async (req, res) => {
       queryParams.push(type);
       paramIndex++;
     }
-    if (category_id) {
+    // category_ids (CSV) wins over category_id; a parent filter sends itself plus its children.
+    const categoryIds = parseSourceIds(category_ids);
+    if (categoryIds.length > 0) {
+      searchCondition += ` AND t.category_id = ANY($${paramIndex}::int[])`;
+      queryParams.push(categoryIds);
+      paramIndex++;
+    } else if (category_id) {
       const categoryIdNum = Number.parseInt(category_id, 10);
       if (Number.isInteger(categoryIdNum) && categoryIdNum > 0) {
         searchCondition += ` AND t.category_id = $${paramIndex}`;
@@ -325,29 +342,46 @@ const getTransactions = async (req, res) => {
         paramIndex++;
       }
     }
+    if (excluded === "hide") searchCondition += " AND t.exclude_from_reports = FALSE";
+    else if (excluded === "only") searchCondition += " AND t.exclude_from_reports = TRUE";
+    searchCondition += transferVisibilityClause(req, "t");
 
-    // Source filter: match the selected accounts on either the source (expense) or target
-    // (income) side, so a filtered account shows both its incomes and expenses.
+    // Source filter: the account's ledger (rows of every member of the selected accounts,
+    // either side), OR today's owner-scoped match so a filter on a payee (not an account) still works.
     const srcFilter = buildSourceFilterClause(sourceIds, paramIndex, "t");
     if (srcFilter.clause) {
-      searchCondition += ` AND ${srcFilter.clause}`;
       queryParams.push(...srcFilter.values);
       paramIndex = srcFilter.nextIndex;
+      searchCondition += ` AND (${srcFilter.clause} OR ${ledgerAccountFilterClause(paramIndex)})`;
+      queryParams.push(sourceIds);
+      paramIndex++;
     }
 
-    // Every param appended after the accessible-user ids belongs to the WHERE filter, so the
+    // "As user": that owner's rows plus member rows on that owner's accounts, inside the same visibility.
+    if (validAsUserId) {
+      searchCondition += ` AND (t.user_id = $${paramIndex} OR ${ledgerOwnerClause(paramIndex)})`;
+      queryParams.push(validAsUserId);
+      paramIndex++;
+    }
+
+    // Every param appended after the base params belongs to the WHERE filter, so the
     // count/totals queries can reuse them verbatim (keeps count honest under a source filter).
-    const filterParams = queryParams.slice(accessibleUserIds.length);
+    const filterParams = queryParams.slice(baseParams.length);
+
+    // Visible = own rows, rows a share admits, OR member rows on an account the requester can see.
+    const visibility = `(${shareVis.clause} OR ${ledgerVisibleClause()})`;
 
     const query = `
+      WITH ${LEDGER_SCOPE_CTE(1)}
       SELECT t.*, c.name as category_name, s.name as source_name, tg.name as target_name,
-             t.recurring_transaction_id as recurring_id, rt.recurrence_type as recurring_recurrence_type
+             t.recurring_transaction_id as recurring_id, rt.recurrence_type as recurring_recurrence_type,
+             ${ledgerVisibleClause()} AS ledger_visible, ${shareVis.clause} AS share_visible
       FROM transactions t
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN sources s ON t.source_id = s.id
       LEFT JOIN targets tg ON t.target_id = tg.id
       LEFT JOIN recurring_transactions rt ON t.recurring_transaction_id = rt.id
-      WHERE t.user_id IN (${placeholders})
+      WHERE ${visibility}
       ${searchCondition}
       ${buildTransactionOrderBy(sort, order)}
       LIMIT $${paramIndex} OFFSET $${paramIndex + 1};
@@ -363,141 +397,32 @@ const getTransactions = async (req, res) => {
     const result = await db.query(query, queryParams);
     const rows = result.rows;
 
-    // Compute per-owner edit capability for requester based on sharing_permissions
-    const distinctOwnerIds = [...new Set(rows.map((r) => r.user_id))];
-    const otherOwners = distinctOwnerIds.filter(
-      (uid) => Number(uid) !== Number(req.user.id),
-    );
-
-    let permsByOwner = {};
-    if (otherOwners.length > 0) {
-      // Parameter $1 is the requester (shared_with_user_id), owners start at $2..$N
-      const ownersPlaceholders = otherOwners
-        .map((_, i) => `$${i + 2}`)
-        .join(", ");
-      const permQuery = `
-        SELECT owner_user_id, permission_level, source_filter
-        FROM sharing_permissions
-        WHERE shared_with_user_id = $1 AND owner_user_id IN (${ownersPlaceholders})
-      `;
-      const permRes = await db.query(permQuery, [req.user.id, ...otherOwners]);
-      // Use for..of to allow awaiting name enrichment
-      permsByOwner = {};
-      for (const r of permRes.rows) {
-        const level = String(r.permission_level || "").trim().toLowerCase();
-        const writableLevels = new Set([
-          "write",
-          "edit",
-          "read_write",
-          "read-write",
-          "rw",
-          "readwrite",
-          "full",
-          "owner",
-        ]);
-        const writable = writableLevels.has(level);
-
-        let allowedSourceIdsNum = null;
-        let allowedSourceIdsStr = null;
-        let allowedSourceNamesLower = null;
-        if (r.source_filter) {
-          try {
-            const parsed = JSON.parse(r.source_filter);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              const nums = [];
-              const strs = [];
-              for (const x of parsed) {
-                const n = Number(x);
-                if (!Number.isNaN(n)) nums.push(n);
-                strs.push(String(x));
-              }
-              allowedSourceIdsNum = nums.length > 0 ? nums : null;
-              allowedSourceIdsStr = strs.length > 0 ? strs : null;
-              if (nums.length > 0) {
-                // Enrich with names of the allowed source ids for name-based fallback (income -> target name matches source name)
-                try {
-                  const namesRes = await db.query(
-                    `SELECT name FROM sources WHERE user_id = $1 AND id = ANY($2)`,
-                    [r.owner_user_id, nums],
-                  );
-                  allowedSourceNamesLower = namesRes.rows
-                    .map((row) => String(row.name || "").trim().toLowerCase())
-                    .filter((s) => s.length > 0);
-                } catch (e) {
-                  // ignore name enrichment errors
-                }
-              }
-            }
-          } catch (e) {
-            // ignore parse errors; treat as no additional source scoping
-          }
-        }
-
-        permsByOwner[r.owner_user_id] = {
-          writable,
-          allowedSourceIdsNum,
-          allowedSourceIdsStr,
-          allowedSourceNamesLower,
-        };
-      }
+    // Per-owner share meta (writable level + source filter) decides visibility and can_edit.
+    const permsByOwner = {};
+    for (const uid of new Set(rows.map((r) => Number(r.user_id)))) {
+      if (uid !== Number(req.user.id)) permsByOwner[uid] = await getSharingPermissionMeta(uid, req.user.id);
     }
 
-    const transactions = rows.reduce((acc, row) => {
+    const transactions = rows.reduce((acc, { ledger_visible: ledgerVisible, share_visible: shareVisible, ...row }) => {
       const ownerId = row.user_id;
+      const ledger_only = isLedgerOnly({ user_id: ownerId, share_visible: shareVisible }, req.user.id);
       // Owner can always view and edit their own
       if (Number(ownerId) === Number(req.user.id)) {
-        acc.push({ ...row, owner_user_id: ownerId, can_edit: true });
+        acc.push({ ...row, owner_user_id: ownerId, can_edit: true, ledger_only });
         return acc;
       }
       const meta = permsByOwner[ownerId];
-      if (!meta) {
-        return acc; // no visibility without a sharing record
-      }
-      // Visibility: if a source filter is defined, only include when row matches allowed sources
-      const hasNumList = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStrList = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      let visible = true;
-      if (hasNumList || hasStrList) {
-        const sidNum = row.source_id != null ? Number(row.source_id) : null;
-        const tidNum = row.target_id != null ? Number(row.target_id) : null;
-        const sidStr = row.source_id != null ? String(row.source_id) : null;
-        const tidStr = row.target_id != null ? String(row.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        visible = !!(numMatch || strMatch);
-        if (!visible && String(row.type).toLowerCase() === "income") {
-          // Name-based fallback: income target name equals allowed source name
-          const tname = String(row.target_name || "").trim().toLowerCase();
-          if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
-            visible = true;
-          }
-        }
-      }
-      if (!visible) {
+      if (!meta || !meta.exists) {
+        // A ledger member's row on an account the requester can see: read-only.
+        if (ledgerVisible === true) acc.push({ ...row, owner_user_id: ownerId, can_edit: false, ledger_only });
         return acc;
       }
-      // Compute can_edit (writable + within allowed list if present)
-      let can_edit = false;
-      if (meta.writable) {
-        if (hasNumList || hasStrList) {
-          const sidNum = row.source_id != null ? Number(row.source_id) : null;
-          const tidNum = row.target_id != null ? Number(row.target_id) : null;
-          const sidStr = row.source_id != null ? String(row.source_id) : null;
-          const tidStr = row.target_id != null ? String(row.target_id) : null;
-          const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-          const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-          can_edit = !!(numMatch || strMatch);
-          if (!can_edit && String(row.type).toLowerCase() === "income") {
-            const tname = String(row.target_name || "").trim().toLowerCase();
-            if (tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname)) {
-              can_edit = true;
-            }
-          }
-        } else {
-          can_edit = true;
-        }
+      const admitted = shareFilterAdmits(meta, row);
+      if (!admitted && ledgerVisible !== true) {
+        return acc;
       }
-      acc.push({ ...row, owner_user_id: ownerId, can_edit });
+      const can_edit = meta.writable && admitted;
+      acc.push({ ...row, owner_user_id: ownerId, can_edit, ledger_only });
       return acc;
     }, []);
 
@@ -508,18 +433,19 @@ const getTransactions = async (req, res) => {
     let totals = null;
     if (offsetNum === 0) {
       const aggQuery = `
+        WITH ${LEDGER_SCOPE_CTE(1)}
         SELECT
           COUNT(*) AS total,
-          COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
-          COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS expenses
+          COALESCE(SUM(CASE WHEN ${incomePred("t")} THEN t.amount ELSE 0 END), 0) AS income,
+          COALESCE(SUM(CASE WHEN ${expensePred("t")} THEN t.amount ELSE 0 END), 0) AS expenses
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN sources s ON t.source_id = s.id
         LEFT JOIN targets tg ON t.target_id = tg.id
-        WHERE t.user_id IN (${placeholders})
+        WHERE ${visibility}
         ${searchCondition}
       `;
-      const aggResult = await db.query(aggQuery, [...accessibleUserIds, ...filterParams]);
+      const aggResult = await db.query(aggQuery, [...baseParams, ...filterParams]);
       const agg = aggResult.rows[0];
       total = parseInt(agg.total, 10);
       const income = parseFloat(agg.income);
@@ -546,18 +472,32 @@ const getTransactionById = async (req, res) => {
     const { id } = req.params;
     const transaction = await Transaction.findById(id);
 
-    if (!transaction) {
+    if (!transaction || (isTransfer(transaction.type) && hidesTransfers(req))) {
       return res.status(404).json({ message: "Transaction not found" });
     }
 
-    // Check if transaction belongs to user or is shared to user
-    if (transaction.user_id !== req.user.id) {
-      // Verify sharing permission row-level for this owner->requester
-      // Viewing is solely controlled by source-based sharing now; use 'all' to determine access
-      const accessibleUserIds = await getAccessibleUserIds(req.user.id, "all");
-      if (!accessibleUserIds.includes(transaction.user_id)) {
+    // Same visibility as the list: own, admitted by a share's source filter, or on a visible shared account.
+    let ledgerOnly = false;
+    if (Number(transaction.user_id) !== Number(req.user.id)) {
+      const sharesRes = await db.query(
+        "SELECT owner_user_id, source_filter FROM sharing_permissions WHERE shared_with_user_id = $1",
+        [req.user.id],
+      );
+      const shareVis = buildShareVisibilityClause(sharesRes.rows, 3, { requesterIndex: 1, requesterId: req.user.id });
+      const visRes = await db.query(
+        `WITH ${LEDGER_SCOPE_CTE(1)}
+         SELECT ${shareVis.clause} AS share_visible, ${ledgerVisibleClause()} AS ledger_visible
+         FROM transactions t
+         LEFT JOIN sources s ON t.source_id = s.id
+         LEFT JOIN targets tg ON t.target_id = tg.id
+         WHERE t.id = $2`,
+        [req.user.id, transaction.id, ...shareVis.values],
+      );
+      const vis = visRes.rows[0];
+      if (!vis || (vis.share_visible !== true && vis.ledger_visible !== true)) {
         return res.status(404).json({ message: "Transaction not found" });
       }
+      ledgerOnly = isLedgerOnly({ user_id: transaction.user_id, share_visible: vis.share_visible }, req.user.id);
     }
 
     // Check for associated recurring transaction
@@ -580,6 +520,7 @@ const getTransactionById = async (req, res) => {
       success: true,
       transaction: {
         ...transaction,
+        ledger_only: ledgerOnly,
         recurring: recurringTransaction || null,
       },
     });
@@ -602,13 +543,13 @@ const updateTransaction = async (req, res) => {
       type,
       description,
       date,
+      exclude_from_reports,
     } = req.body;
 
     // Normalize incoming strings
     const norm = (s) => (s == null ? null : String(s).trim());
     const normLower = (s) => (s == null ? null : String(s).trim().toLowerCase());
 
-    const inCategory = norm(category);
     const inSource = norm(source);
     const inTarget = norm(target);
 
@@ -630,28 +571,22 @@ const updateTransaction = async (req, res) => {
       const meta = await getSharingPermissionMeta(ownerId, req.user.id);
       if (!meta.exists) return res.status(404).json({ message: "Transaction not found" });
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNum = transaction.source_id != null ? Number(transaction.source_id) : null;
-        const tidNum = transaction.target_id != null ? Number(transaction.target_id) : null;
-        const sidStr = transaction.source_id != null ? String(transaction.source_id) : null;
-        const tidStr = transaction.target_id != null ? String(transaction.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: target name equals an allowed source name
-          if (String(transaction.type).toLowerCase() === "income") {
-            const tname = String(transaction.target_name || "").trim().toLowerCase();
-            if (!(tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      if (!shareFilterAdmits(meta, transaction)) return res.status(403).json({ message: "Forbidden" });
     }
+
+    const conflict = transferWriteConflict({
+      hidesTransfers: hidesTransfers(req),
+      storedType: transaction.type,
+      newType: type,
+    });
+    if (conflict) return sendRuleError(res, conflict);
+    const nextType = type || transaction.type;
+    const nextSourceName = source !== undefined ? inSource : transaction.source_name;
+    const nextTargetName = target !== undefined ? inTarget : transaction.target_name;
+    const transferError = validateTransfer({ type: nextType, source: nextSourceName, target: nextTargetName });
+    if (transferError) return sendRuleError(res, transferError);
+    const sides = accountSides(nextType);
+    const inCategory = isTransfer(nextType) ? null : norm(category);
 
     // Handle category
     // Use explicit undefined check so a client can clear category by sending `category_id: null`
@@ -681,7 +616,7 @@ const updateTransaction = async (req, res) => {
     // Validate category by existence (categories are global by name/id here — mirrors
     // createTransaction). A shared transaction may carry a category owned by the other
     // party, so do NOT enforce per-owner ownership or the edit 404s.
-    if (categoryId && !category) {
+    if (categoryId && !category && !isTransfer(nextType)) {
       const byId = await db.query(
         "SELECT id FROM categories WHERE id = $1 LIMIT 1",
         [categoryId],
@@ -745,38 +680,31 @@ const updateTransaction = async (req, res) => {
     if (!isOwner) {
       const meta = await getSharingPermissionMeta(ownerId, req.user.id);
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNumNew = source_id != null ? Number(source_id) : null;
-        const tidNumNew = target_id != null ? Number(target_id) : null;
-        const sidStrNew = source_id != null ? String(source_id) : null;
-        const tidStrNew = target_id != null ? String(target_id) : null;
-        const numMatch = (sidNumNew != null && meta.allowedSourceIdsNum?.includes(sidNumNew)) || (tidNumNew != null && meta.allowedSourceIdsNum?.includes(tidNumNew));
-        const strMatch = (sidStrNew != null && meta.allowedSourceIdsStr?.includes(sidStrNew)) || (tidStrNew != null && meta.allowedSourceIdsStr?.includes(tidStrNew));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: new target name equals an allowed source name
-          if (String(type || transaction.type).toLowerCase() === "income") {
-            const tnameNew = String(target || transaction.target_name || "").trim().toLowerCase();
-            if (!(tnameNew && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tnameNew))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      const next = { source_id, type: type || transaction.type, target_name: target || transaction.target_name };
+      if (!shareFilterAdmits(meta, next)) return res.status(403).json({ message: "Forbidden" });
     }
+
+    // Own-account sides of the resulting row are promoted to accounts (owner's sources).
+    if (sides.source) await ensureAccount(ownerId, nextSourceName, db);
+    if (sides.target) await ensureAccount(ownerId, nextTargetName, db);
+
+    // exclude_from_reports changes only when the key was sent; null keeps the stored flag.
+    const stored = reportFields({
+      type: nextType,
+      categoryId,
+      excludeFromReports: typeof exclude_from_reports === "boolean" ? exclude_from_reports : null,
+    });
 
     const updatedTransaction = await Transaction.update(
       id,
-      categoryId,
+      stored.categoryId,
       source_id,
       target_id,
       amount || transaction.amount,
-      type || transaction.type,
+      nextType,
       description || transaction.description,
       date || transaction.date,
+      stored.excludeFromReports,
     );
 
     if (process.env.DEBUG === "true") {
@@ -871,27 +799,7 @@ const deleteTransaction = async (req, res) => {
       if (!meta.exists) return res.status(404).json({ message: "Transaction not found" });
       if (!meta.writable) return res.status(403).json({ message: "Forbidden" });
 
-      const hasNum = Array.isArray(meta.allowedSourceIdsNum) && meta.allowedSourceIdsNum.length > 0;
-      const hasStr = Array.isArray(meta.allowedSourceIdsStr) && meta.allowedSourceIdsStr.length > 0;
-      if (hasNum || hasStr) {
-        const sidNum = transaction.source_id != null ? Number(transaction.source_id) : null;
-        const tidNum = transaction.target_id != null ? Number(transaction.target_id) : null;
-        const sidStr = transaction.source_id != null ? String(transaction.source_id) : null;
-        const tidStr = transaction.target_id != null ? String(transaction.target_id) : null;
-        const numMatch = (sidNum != null && meta.allowedSourceIdsNum?.includes(sidNum)) || (tidNum != null && meta.allowedSourceIdsNum?.includes(tidNum));
-        const strMatch = (sidStr != null && meta.allowedSourceIdsStr?.includes(sidStr)) || (tidStr != null && meta.allowedSourceIdsStr?.includes(tidStr));
-        if (!(numMatch || strMatch)) {
-          // Fallback for income: match by target name = allowed source name
-          if (String(transaction.type).toLowerCase() === "income") {
-            const tname = String(transaction.target_name || "").trim().toLowerCase();
-            if (!(tname && Array.isArray(meta.allowedSourceNamesLower) && meta.allowedSourceNamesLower.includes(tname))) {
-              return res.status(403).json({ message: "Forbidden" });
-            }
-          } else {
-            return res.status(403).json({ message: "Forbidden" });
-          }
-        }
-      }
+      if (!shareFilterAdmits(meta, transaction)) return res.status(403).json({ message: "Forbidden" });
     }
 
     // Authorized; remove any cross-user mirror BEFORE deleting the origin
@@ -1003,9 +911,12 @@ const getDashboardData = async (req, res) => {
 
     // Cache key based on user, date range, and view mode (plus the source filter, so a
     // filtered dashboard never serves cached unfiltered totals or vice versa).
+    // The recent list differs for clients that cannot see transfers, so they get their own entry.
+    const hideTransfers = hidesTransfers(req);
     const viewMode =
       (timeRange || "monthly") +
-      (sourceIds.length ? `:src=${sourceIds.join(",")}` : "");
+      (sourceIds.length ? `:src=${sourceIds.join(",")}` : "") +
+      (hideTransfers ? ":notransfer" : "");
     const cacheKey = cache.dashboardKey(req.user.id, startDateStr, endDateStr, viewMode);
 
     // Try cache first
@@ -1058,6 +969,7 @@ const getDashboardData = async (req, res) => {
         endDateStr,
         5,
         incomeDisabled,
+        hideTransfers,
       );
       recentTransactions = recentTransactions.concat(rec);
 
@@ -1170,15 +1082,12 @@ const getDashboardData = async (req, res) => {
 };
 
 /**
- * Per-account balances: opening balance + all-time net. See utils/accountBalance.js for the
- * sign convention. withSynced:false — this repo has no SimpleFIN and no synced_balance column.
+ * Per-account balances over the shared-account ledger: opening balance + all-time net.
+ * `total` is the requester's net worth. withSynced:false: this repo has no synced_balance column.
  */
 const getAccountBalances = async (req, res) => {
   try {
-    let userIds = await getAccessibleUserIds(req.user.id, "all");
-    if (!Array.isArray(userIds) || userIds.length === 0) userIds = [req.user.id];
-
-    const { text, values } = buildBalancesQuery(userIds, { withSynced: false });
+    const { text, values } = buildBalancesQuery(req.user.id, { withSynced: false });
     const result = await db.query(text, values);
     const balances = result.rows.map(rowToBalance);
 
@@ -1193,6 +1102,7 @@ const getAccountBalances = async (req, res) => {
  * Get net worth data (all-time income - expenses with monthly trend)
  * Used for the Net Worth dashboard card
  */
+// Deprecated: income-minus-expense "net worth" kept for old web bundles; accounts use /api/accounts/net-worth.
 const getNetWorth = async (req, res) => {
   try {
     const { asUserId } = req.query;
@@ -1206,8 +1116,8 @@ const getNetWorth = async (req, res) => {
     // Get all-time totals
     const allTimeTotals = await db.query(
       `SELECT 
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as total_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as total_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as total_expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])`,
       [userIds]
@@ -1225,8 +1135,8 @@ const getNetWorth = async (req, res) => {
     const monthlyTrend = await db.query(
       `SELECT 
         TO_CHAR(date, 'YYYY-MM') as month,
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])
         AND date >= $2::date
@@ -1241,8 +1151,8 @@ const getNetWorth = async (req, res) => {
     // First get all transactions before the 6-month window to establish baseline
     const baselineTotals = await db.query(
       `SELECT 
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) as total_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as total_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) as total_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) as total_expenses
       FROM transactions 
       WHERE user_id = ANY($1::int[])
         AND date < $2::date`,
@@ -1346,8 +1256,8 @@ const getSafeToSpend = async (req, res) => {
     // 1. Get current month income and expenses
     const summaryResult = await db.query(
       `SELECT
-        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS monthly_income,
-        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS monthly_expenses
+        COALESCE(SUM(CASE WHEN ${incomePred("")} THEN amount ELSE 0 END), 0) AS monthly_income,
+        COALESCE(SUM(CASE WHEN ${expensePred("")} THEN amount ELSE 0 END), 0) AS monthly_expenses
       FROM transactions
       WHERE user_id = $1 AND date >= $2 AND date <= $3`,
       [userId, monthStartStr, monthEndStr]
@@ -1364,6 +1274,8 @@ const getSafeToSpend = async (req, res) => {
     yesterday.setHours(0, 0, 0, 0);
 
     for (const rt of recurringTransactions) {
+      // Transfers neither earn nor spend; only income/expense rules count.
+      if (rt.type !== "expense" && rt.type !== "income") continue;
       // Find all occurrences between now and end of month
       let checkDate = new Date(yesterday);
       while (true) {
@@ -1373,7 +1285,7 @@ const getSafeToSpend = async (req, res) => {
           const amount = parseFloat(rt.amount);
           if (rt.type === 'expense') {
             upcomingRecurringExpenses += amount;
-          } else {
+          } else if (rt.type === 'income') {
             upcomingRecurringIncome += amount;
           }
           upcomingItems.push({
@@ -1444,8 +1356,8 @@ const getSpendingPace = async (req, res) => {
 
     const result = await db.query(
       `SELECT
-        COALESCE(SUM(CASE WHEN date >= $2 AND date <= $3 AND type = 'expense' THEN amount ELSE 0 END), 0) AS current_spent,
-        COALESCE(SUM(CASE WHEN date >= $4 AND date <= $5 AND type = 'expense' THEN amount ELSE 0 END), 0) AS prev_spent
+        COALESCE(SUM(CASE WHEN date >= $2 AND date <= $3 AND ${expensePred("")} THEN amount ELSE 0 END), 0) AS current_spent,
+        COALESCE(SUM(CASE WHEN date >= $4 AND date <= $5 AND ${expensePred("")} THEN amount ELSE 0 END), 0) AS prev_spent
       FROM transactions WHERE user_id = $1`,
       [userId, currentMonthStart, today, prevMonthStart, prevMonthEndStr]
     );

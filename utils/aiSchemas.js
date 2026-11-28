@@ -32,7 +32,7 @@ const parseResponseSchema = z.object({
   // LLMs occasionally return amount as a string ("24.90"). Coerce to number
   // so the response passes schema validation in those cases.
   amount: z.coerce.number().positive().nullable(),
-  type: z.enum(["expense", "income"]).nullable(),
+  type: z.enum(["expense", "income", "transfer"]).nullable(),
   // Models drop keys whose template value is a constant null (receipt `source`); missing = null.
   description: z.string().max(80).nullable().default(null),
   category: z.string().max(64).nullable().default(null),
@@ -44,6 +44,8 @@ const parseResponseSchema = z.object({
     .nullable()
     .default(null),
   currency: z.string().max(8).nullable().optional(),
+  // Transfer only: the own account that receives the money (`source` is the FROM account).
+  to_account: z.string().max(64).nullable().optional(),
 });
 
 // Base64 image cap (~6 MiB) — kept just under the route/server.js 6 MiB body gate so an oversized image fails as a clean 400 (schema) rather than a 413.
@@ -69,7 +71,7 @@ const speechResponseSchema = z.object({
   is_financial: z.union([z.boolean(), z.string()]).nullable().optional(),
   intent: z.enum(["transaction", "goal_create", "goal_contribution"]).nullable().optional(),
   amount: z.coerce.number().positive().nullable().optional(),
-  type: z.enum(["expense", "income"]).nullable().optional(),
+  type: z.enum(["expense", "income", "transfer"]).nullable().optional(),
   description: z.string().max(80).nullable().optional(),
   category: z.string().max(64).nullable().optional(),
   source: z.string().max(64).nullable().optional(),
@@ -78,6 +80,7 @@ const speechResponseSchema = z.object({
   goal_name: z.string().max(64).nullable().optional(),
   goal_target: z.coerce.number().positive().nullable().optional(),
   goal_deadline: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  to_account: z.string().max(64).nullable().optional(),
 });
 
 const chatMessageSchema = z.object({

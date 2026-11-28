@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "deltaCases": [
+    { "name": "expense out of checking", "txn": {"type":"expense","amount":10,"source_name":"Checking","target_name":"REWE"}, "account":"checking", "delta": -10 },
+    { "name": "income into checking, trimmed", "txn": {"type":"income","amount":2500,"source_name":"ACME","target_name":" Checking "}, "account":"Checking", "delta": 2500 },
+    { "name": "transfer out", "txn": {"type":"transfer","amount":100,"source_name":"Checking","target_name":"Savings"}, "account":"Checking", "delta": -100 },
+    { "name": "transfer in", "txn": {"type":"transfer","amount":100,"source_name":"Checking","target_name":"Savings"}, "account":"savings", "delta": 100 },
+    { "name": "self transfer is a wash", "txn": {"type":"transfer","amount":5,"source_name":"Cash","target_name":"cash"}, "account":"Cash", "delta": 0 },
+    { "name": "expense into own account is not an inflow", "txn": {"type":"expense","amount":7,"source_name":"Checking","target_name":"Savings"}, "account":"Savings", "delta": 0 },
+    { "name": "income with own account as source leaves it", "txn": {"type":"income","amount":50,"source_name":"Savings","target_name":"Checking"}, "account":"Savings", "delta": -50 },
+    { "name": "excluded expense still moves the balance", "txn": {"type":"expense","amount":20000,"source_name":"Checking","target_name":"Car dealer","exclude_from_reports":true}, "account":"Checking", "delta": -20000 },
+    { "name": "unrelated account", "txn": {"type":"expense","amount":3,"source_name":"Card","target_name":"Shop"}, "account":"Checking", "delta": 0 }
+  ],
+  "ledger": {
+    "accounts": [ {"name":"Checking","opening":1000,"include":true}, {"name":"Savings","opening":0,"include":true}, {"name":"Old","opening":5,"include":false} ],
+    "txns": [
+      {"id":1,"type":"income","amount":2500,"source_name":"ACME","target_name":"Checking","date":"2026-01-31"},
+      {"id":2,"type":"expense","amount":40.5,"source_name":"Checking","target_name":"REWE","date":"2026-02-02"},
+      {"id":3,"type":"transfer","amount":500,"source_name":"Checking","target_name":"Savings","date":"2026-02-03"},
+      {"id":4,"type":"expense","amount":20000,"source_name":"Checking","target_name":"Car dealer","date":"2026-02-10","exclude_from_reports":true}
+    ],
+    "balances": { "Checking": -17040.5, "Savings": 500, "Old": 5 },
+    "netWorth": -16540.5,
+    "trend": { "months": ["2026-01","2026-02"], "values": [3500, -16540.5] },
+    "running": { "account": "Checking", "current": -17040.5, "newestFirstIds": [4,3,2,1], "after": [-17040.5, 2959.5, 3459.5, 3500] },
+    "totals": { "income": 2500, "expense": 40.5 }
+  }
+}

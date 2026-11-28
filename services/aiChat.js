@@ -1,6 +1,7 @@
 const logger = require("../utils/logger");
 const { postOpenRouter } = require("./aiProxy");
 const { parseSourceIds, buildSourceFilterClause } = require("../utils/sourceFilter");
+const { incomePred, expensePred } = require("../utils/txnInclusion");
 const { buildBalancesQuery, rowToBalance, sumTotal } = require("../utils/accountBalance");
 
 const MAX_TOOL_ITERATIONS = 4;
@@ -61,6 +62,7 @@ const buildChatSystemPrompt = ({ today, language }) => [
   "Politely refuse questions unrelated to personal finance and steer the conversation back.",
   "You are not a financial, tax, or legal advisor: do not give investment, tax, or legal recommendations. If asked, say briefly that you can only explain the user's own numbers and that they should ask a professional for advice.",
   "Affordability and budget-planning questions (e.g. \"can I afford a new car / a holiday / X per month?\") ARE questions about the user's own data, not advice: call the tools to get the last 3-6 months of income and expenses (get_category_breakdown or query_transactions per month) plus get_account_balances, compute the average monthly net savings (income minus expenses), and answer with those numbers — e.g. current balance, average monthly surplus, and how many months of surplus a stated price would take. Ask for the price if the user did not give one, but still present the surplus and balance first. Present it as a calculation from their data, not as a recommendation.",
+  "A transfer moves money between the user's own accounts; it is excluded from income and expense totals (query_transactions with type transfer lists them).",
   `Answer in the user's language when it is detectable from their message; default to ${language || "English"} otherwise.`,
   "Use the informal register (German: du, not Sie; French: tu; Spanish/Portuguese/Italian: tú/tu; Dutch: je; Polish: ty; Russian: ты) — the app speaks to the user as a friend.",
   "Category names are NOT ids: when the user names a category (e.g. \"Auto\"), call list_categories first to resolve the id, or filter with the free-text `q` parameter. If a filtered query returns 0 rows, retry once with `q` before telling the user there is no data.",
@@ -83,7 +85,7 @@ const CHAT_TOOLS = [
         properties: {
           start_date: { type: "string", description: "YYYY-MM-DD, inclusive" },
           end_date: { type: "string", description: "YYYY-MM-DD, inclusive" },
-          type: { type: "string", enum: ["income", "expense"] },
+          type: { type: "string", enum: ["income", "expense", "transfer"] },
           category_id: { type: "integer" },
           source_ids: { type: "array", items: { type: "integer" } },
           q: { type: "string", description: "free-text search over description/category/source/target" },
@@ -111,7 +113,7 @@ const CHAT_TOOLS = [
     type: "function",
     function: {
       name: "get_account_balances",
-      description: "Current balance of every one of the user's accounts, plus the total.",
+      description: "Current balance of every account the user can see (own, and shared with them: is_shared), plus total = the user's net worth (own accounts with include_in_net_worth).",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -175,7 +177,7 @@ const realQueryTransactions = async ({ userId, start_date, end_date, type, categ
     filterParams.push(end_date);
     idx++;
   }
-  if (type === "income" || type === "expense") {
+  if (type === "income" || type === "expense" || type === "transfer") {
     where += ` AND t.type = $${idx}`;
     filterParams.push(type);
     idx++;
@@ -205,8 +207,8 @@ const realQueryTransactions = async ({ userId, start_date, end_date, type, categ
 
   const aggQuery = `
     SELECT
-      COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
-      COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS expense
+      COALESCE(SUM(CASE WHEN ${incomePred("t")} THEN t.amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN ${expensePred("t")} THEN t.amount ELSE 0 END), 0) AS expense
     FROM transactions t
     LEFT JOIN categories c ON t.category_id = c.id
     LEFT JOIN sources s ON t.source_id = s.id
@@ -223,8 +225,8 @@ const realQueryTransactions = async ({ userId, start_date, end_date, type, categ
       SELECT
         t.user_id,
         COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), CONCAT('User #', u.id)) AS owner_name,
-        COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
-        COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount ELSE 0 END), 0) AS expense
+        COALESCE(SUM(CASE WHEN ${incomePred("t")} THEN t.amount ELSE 0 END), 0) AS income,
+        COALESCE(SUM(CASE WHEN ${expensePred("t")} THEN t.amount ELSE 0 END), 0) AS expense
       FROM transactions t
       LEFT JOIN categories c ON t.category_id = c.id
       LEFT JOIN sources s ON t.source_id = s.id
@@ -299,20 +301,27 @@ const realGetBreakdown = async ({ userId, start_date, end_date }) => {
   return { expense_by_category };
 };
 
+/** Tool output from rowToBalance rows: every ledger account (all is_account), total = net worth. */
+const balancesToolResult = (rows) => ({
+  balances: rows.map((b) => ({
+    name: b.name,
+    balance: b.balance,
+    is_synced: b.isSynced,
+    is_account: true,
+    account_type: b.accountType,
+    include_in_net_worth: b.includeInNetWorth,
+    is_archived: b.isArchived,
+    is_shared: b.isShared,
+  })),
+  total: sumTotal(rows),
+});
+
 const realGetBalances = async ({ userId }) => {
   const db = require("../config/db");
-  const { getAccessibleUserIds } = require("../utils/access");
-
-  let userIds = await getAccessibleUserIds(userId, "all");
-  if (!Array.isArray(userIds) || userIds.length === 0) userIds = [userId];
-  // This repo has no SimpleFIN / synced_balance column — see utils/accountBalance.js.
-  const { text, values } = buildBalancesQuery(userIds, { withSynced: false });
+  // This repo has no SimpleFIN / synced_balance column, see utils/accountBalance.js.
+  const { text, values } = buildBalancesQuery(userId, { withSynced: false });
   const result = await db.query(text, values);
-  const rows = result.rows.map(rowToBalance);
-  return {
-    balances: rows.map((b) => ({ name: b.name, balance: b.balance, is_synced: b.isSynced })),
-    total: sumTotal(rows),
-  };
+  return balancesToolResult(result.rows.map(rowToBalance));
 };
 
 /**
@@ -509,4 +518,5 @@ module.exports = {
   monthlyCapUsd,
   isOverMonthlyCap,
   getMonthlyCostUsd: realGetMonthlyCostUsd,
+  balancesToolResult,
 };

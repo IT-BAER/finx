@@ -37,8 +37,8 @@ const amountSchema = z.number()
     message: 'Amount must be a positive number'
   });
 
-const transactionTypeSchema = z.enum(['income', 'expense'], {
-  errorMap: () => ({ message: 'Type must be either "income" or "expense"' })
+const transactionTypeSchema = z.enum(['income', 'expense', 'transfer'], {
+  errorMap: () => ({ message: 'Type must be "income", "expense" or "transfer"' })
 });
 
 // ============================================
@@ -58,6 +58,8 @@ const createTransactionSchema = z.object({
   target_id: optionalIdSchema,
   description: z.string().max(500).optional().nullable(),
   date: optionalDateSchema,
+  // Income/expense only; the controller forces FALSE for transfers.
+  exclude_from_reports: z.boolean().optional(),
   _tempId: z.union([z.string(), z.number()]).optional(),
   recurring_transaction_id: optionalIdSchema,
   // Recurring transaction fields (used by AddTransaction page, stripped before storage)
@@ -91,11 +93,14 @@ const getTransactionsQuerySchema = z.object({
   source: z.string().optional(),
   type: transactionTypeSchema.optional(),
   category_id: z.string().regex(/^\d+$/).optional(),
+  // CSV of category ids (a parent filter sends itself plus its children); wins over category_id.
+  category_ids: z.string().regex(/^[0-9,\s]*$/).max(200).optional(),
   // CSV of source ids to filter by, e.g. "42,7". Parsed + validated in the controller.
   source_ids: z.string().regex(/^[0-9,\s]*$/).max(200).optional(),
   // Sortable ledger columns; the controller whitelists these again before they touch SQL.
   sort: z.enum(["date", "amount", "description", "category"]).optional(),
   order: z.enum(["asc", "desc"]).optional(),
+  excluded: z.enum(["show", "hide", "only"]).optional(),
 });
 
 // ============================================

@@ -82,7 +82,8 @@ interface TransactionFilters {
   endDate?: string;
   category?: string;
   source?: string;
-  type?: 'income' | 'expense';
+  type?: 'income' | 'expense' | 'transfer';
+  excluded?: 'show' | 'hide' | 'only';
   searchQuery?: string;
   limit?: number;
   offset?: number;

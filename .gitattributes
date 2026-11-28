@@ -16,3 +16,7 @@ Dockerfile* text eol=lf
 *.gif binary
 *.ico binary
 *.webp binary
+
+# Shared ledger/matcher fixtures are compared byte for byte with the app copies.
+tests/fixtures/*.json text eol=lf
+frontend/src/utils/__fixtures__/*.json text eol=lf

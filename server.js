@@ -141,8 +141,15 @@ app.get("/api/health", (req, res) => {
   res.status(200).json({
     ok: true,
     time: Date.now(),
-    apiVersion: 2,
-    capabilities: { transactionsPagination: true },
+    apiVersion: 3,
+    capabilities: {
+      transactionsPagination: true,
+      transfers: true,
+      excludeFromReports: true,
+      accounts: true,
+      subcategories: true,
+      ruleApply: true,
+    },
   });
 });
 app.get("/ready", async (req, res) => {
@@ -156,6 +163,8 @@ app.get("/ready", async (req, res) => {
   }
 });
 
+app.use(require("./middleware/clientFeatures").clientFeatures);
+
 // API Routes
 // Auth routes need separate handling - some endpoints are sensitive, others less so
 const authRouter = require("./routes/auth");
@@ -164,6 +173,7 @@ app.use("/api/categories", require("./routes/category"));
 app.use("/api/transactions", transactionWriteLimiter, require("./routes/transaction"));
 app.use("/api/recurring-transactions", transactionWriteLimiter, require("./routes/recurring-transactions"));
 app.use("/api/sources", require("./routes/source"));
+app.use("/api/accounts", require("./routes/account"));
 app.use("/api/targets", require("./routes/target"));
 app.use("/api/merchant-rules", require("./routes/merchantRule"));
 app.use("/api/sharing", require("./routes/sharing"));

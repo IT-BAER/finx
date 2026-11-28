@@ -1,3 +1,5 @@
+import { rollUpByParent, drillIntoParent } from "../utils/categoryTree";
+import { useCategories } from "../hooks/useQueries";
 import { useState, useEffect, useRef } from "react";
 import { transactionAPI, sharingAPI } from "../services/api.jsx";
 import offlineAPI from "../services/offlineAPI.js";
@@ -21,6 +23,9 @@ import ChartLegend from "../components/ChartLegend.jsx";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage.jsx";
 import Card from "../components/Card.jsx";
 import SummaryCards from "../components/SummaryCards.jsx";
+import NetWorthCard from "../components/NetWorthCard.jsx";
+import { countsAsExpense, countsAsIncome, isTransfer, amountSign } from "../utils/txnInclusion";
+import { matchesAccountFilter } from "../utils/accountFilter";
 
 // Helper function to get YYYY-MM-DD from a date object in local timezone
 const parseLocalDate = (value) => {
@@ -157,6 +162,9 @@ async function loadDashboardData() {
 }
 
 const Dashboard = () => {
+  const [catDrill, setCatDrill] = useState(null); // parent category name the donut is drilled into
+  const { data: catTreeData } = useCategories();
+  const catTree = Array.isArray(catTreeData) ? catTreeData : catTreeData?.categories || [];
   const navigate = useNavigate();
   const { t, language, formatCurrency, formatDate, formatPercent } = useTranslation();
   const { user } = useAuth();
@@ -240,7 +248,7 @@ const Dashboard = () => {
           const all = await offlineAPI.getAllTransactions();
           const expenseSourceIds = new Set(
             (all || [])
-              .filter((t) => String(t.type).toLowerCase() === "expense" && t.source_id != null)
+              .filter((t) => ["expense", "transfer"].includes(String(t.type).toLowerCase()) && t.source_id != null)
               .map((t) => String(t.source_id)),
           );
           if (expenseSourceIds.size > 0) {
@@ -355,23 +363,14 @@ const Dashboard = () => {
         if (shouldFilterLocal) {
           // Convert selectedSources to strings for consistent comparison
           const selectedSourceIds = new Set(selectedSources.map(id => String(id)));
-          // Also build a quick lookup of selected names (for mapping income target_name -> source)
+          // Selected account names: incomes and transfers match their target by name
           const selectedNamesLower = new Set(
             (sources || [])
               .filter((s) => selectedSourceIds.has(String(s.id)))
               .map((s) => String(s.name || "").trim().toLowerCase())
           );
 
-          filtered = (all || []).filter((tx) => {
-            const sid = tx.source_id != null ? String(tx.source_id) : null;
-            if (sid && selectedSourceIds.has(sid)) return true;
-            // For incomes, map by target_name to selected source names (server does similar fallback)
-            if (String(tx.type).toLowerCase() === "income") {
-              const tname = String(tx.target_name || "").trim().toLowerCase();
-              if (tname && selectedNamesLower.has(tname)) return true;
-            }
-            return false;
-          });
+          filtered = (all || []).filter((tx) => matchesAccountFilter(tx, selectedSourceIds, selectedNamesLower));
         }
 
         // =============================
@@ -386,7 +385,7 @@ const Dashboard = () => {
         };
 
         (filtered || [])
-          .filter((tx) => tx?.type === "expense")
+          .filter(countsAsExpense)
           .forEach((tx) => {
             const d = new Date(tx.date);
             if (!(d >= monthStart && d <= monthEnd)) return;
@@ -498,7 +497,7 @@ const Dashboard = () => {
         }
 
         (filtered || [])
-          .filter((tx) => tx?.type === "expense")
+          .filter(countsAsExpense)
           .forEach((tx) => {
             const d = new Date(tx.date);
             if (d < weekStart || d > weekEnd) return; // enforce 7-day window
@@ -519,7 +518,7 @@ const Dashboard = () => {
           monthMap.set(toYYYYMMDD(d), 0);
         }
         (filtered || [])
-          .filter((tx) => tx?.type === "expense")
+          .filter(countsAsExpense)
           .forEach((tx) => {
             const d = new Date(tx.date);
             if (d < monthStart || d > now) return;
@@ -549,7 +548,7 @@ const Dashboard = () => {
         const categoryExpenseMap = new Map();
         
         filteredMonthly
-          .filter((tx) => tx?.type === "expense")
+          .filter(countsAsExpense)
           .forEach((tx) => {
             const categoryName = tx.category_name || "Other";
             if (!categoryExpenseMap.has(categoryName)) {
@@ -593,7 +592,7 @@ const Dashboard = () => {
         const start = new Date(now.getFullYear(), now.getMonth(), 1);
         const end = now;
         const top = (all || [])
-          .filter((tx) => tx?.type === "expense")
+          .filter(countsAsExpense)
           .filter((tx) => {
             const d = new Date(tx.date);
             return d >= start && d <= end;
@@ -638,9 +637,9 @@ const Dashboard = () => {
           if (idx < 0) return;
 
           let sid = null;
-          if (String(tx.type).toLowerCase() === 'expense') {
+          if (countsAsExpense(tx)) {
             sid = tx.source_id != null ? String(tx.source_id) : null;
-          } else if (String(tx.type).toLowerCase() === 'income') {
+          } else if (countsAsIncome(tx)) {
             const tname = String(tx.target_name || '').trim().toLowerCase();
             const ids = nameToIds.get(tname) || [];
             if (ids.length > 0) {
@@ -649,7 +648,7 @@ const Dashboard = () => {
           }
           if (!sid) return;
 
-          if (String(tx.type).toLowerCase() === 'expense') {
+          if (countsAsExpense(tx)) {
             if (!bySrcExp.has(sid)) bySrcExp.set(sid, new Array(7).fill(0));
             const arr = bySrcExp.get(sid);
             arr[idx] += Number(tx.amount || 0);
@@ -983,6 +982,11 @@ const Dashboard = () => {
         incomeTrackingDisabled={isIncomeTrackingDisabled}
       />
 
+      {/* Accounts: net worth, its 12-month trend and the first accounts */}
+      <AnimatedSection delay={0.25} scrollTriggered={false}>
+        <NetWorthCard className="mb-8" />
+      </AnimatedSection>
+
       {/* Daily Expenses Chart - Moved to top */}
       <AnimatedSection delay={0.3} scrollTriggered={false}>
       <div className="card md:h-[370px] mb-8">
@@ -1071,11 +1075,16 @@ const Dashboard = () => {
                 ? filteredExpenseByCategory 
                 : dashboardData?.expenseByCategory || [];
               
-              const catLabels = expenseByCategoryData.map((item) => {
-                const name = (item.category_name || "").trim();
-                return name !== "" ? name : (t("uncategorized") || "Uncategorized");
-              });
-              const catValues = expenseByCategoryData.map((item) => parseFloat(item.total));
+              // Roll up by parent category; a drillable parent opens its children and "<Parent> other".
+              const baseRows = expenseByCategoryData.map((item) => ({ name: (item.category_name || "").trim(), total: parseFloat(item.total) || 0 }));
+              const drilled = catDrill ? drillIntoParent(baseRows, catDrill, catTree, (p) => t("categoryOther", { parent: p })) : [];
+              const catItems = drilled.length > 0 ? drilled : rollUpByParent(baseRows, catTree);
+              const selectCat = (idx) => {
+                const item = catItems[idx];
+                if (item?.drillable && !catDrill) setCatDrill(item.name);
+              };
+              const catLabels = catItems.map((item) => (item.name !== "" ? item.name : (t("uncategorized") || "Uncategorized")));
+              const catValues = catItems.map((item) => item.total);
               // Colour by category name (stable across the donut, its legend and re-sorts).
               const catColorMap = assignCategoryColors(catLabels);
               const catColors = catLabels.map((l) => catColorMap.get(l));
@@ -1085,10 +1094,16 @@ const Dashboard = () => {
 
               return expenseByCategoryData.length > 0 ? (
                 <>
+                  {catDrill && (
+                <button type="button" className="text-sm text-cyan-600 hover:underline mb-2 self-start" onClick={() => setCatDrill(null)}>
+                  ← {t("allCategories")} · {catDrill}
+                </button>
+              )}
                   {/* Mobile: donut + scrollable legend */}
                   <div className="md:hidden">
                     <div className="w-full h-44">
                       <SvgDonut
+                        onSelect={selectCat}
                         values={catValues}
                         colors={catColors}
                         borderColors={catColors.map(c => c.replace("0.85", "1"))}
@@ -1110,6 +1125,7 @@ const Dashboard = () => {
                   <div className="hidden md:flex items-center gap-6 w-full flex-1 h-full">
                     <div className="flex-2 h-full flex-1 min-w-0 overflow-hidden p-2 flex items-center justify-center" style={{ minHeight: 0 }}>
                       <SvgDonut
+                        onSelect={selectCat}
                         values={catValues}
                         colors={catColors}
                         borderColors={catColors.map(c => c.replace("0.85", "1"))}
@@ -1122,12 +1138,12 @@ const Dashboard = () => {
                     <div className="w-60 max-h-[260px] overflow-y-auto pt-1 self-center scrollbar-thin-modern">
                       <table className="w-full text-sm">
                         <tbody>
-                          {expenseByCategoryData.map((item, idx) => {
-                            const name = (item.category_name || "").trim() || (t("uncategorized") || "Uncategorized");
+                          {catItems.map((item, idx) => {
+                            const name = catLabels[idx];
                             const amount = Number(item.total || 0);
                             const color = catColors[idx % catColors.length];
                             return (
-                              <tr key={`${name}-${idx}`} className="h-9">
+                              <tr key={`${name}-${idx}`} className={`h-9 ${item.drillable && !catDrill ? "cursor-pointer hover:opacity-80" : ""}`} onClick={() => selectCat(idx)}>
                                 <td className="align-middle pr-3">
                                   <div className="flex items-center min-w-0">
                                     <span className="inline-block h-2.5 w-2.5 rounded-full mr-3 shrink-0" style={{ backgroundColor: color }} aria-hidden="true" />
@@ -1463,7 +1479,7 @@ const Dashboard = () => {
             // Filter out income transactions if income tracking is disabled
             const filteredTransactions = isIncomeTrackingDisabled
               ? recentTransactionsData.filter(
-                  (t) => t.type === "expense",
+                  (t) => t.type !== "income",
                 )
               : recentTransactionsData;
 
@@ -1510,9 +1526,9 @@ const Dashboard = () => {
                             </div>
                           </div>
                           <div
-                            className={`font-medium whitespace-nowrap ml-2 ${transaction.type === "income" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
+                            className={`font-medium whitespace-nowrap ml-2 ${isTransfer(transaction) ? "text-app" : transaction.type === "income" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
                           >
-                            {transaction.type === "income" ? "+" : "-"}
+                            {amountSign(transaction)}
                             {formatCurrency(parseFloat(transaction.amount))}
                           </div>
                         </div>
@@ -1557,9 +1573,9 @@ const Dashboard = () => {
                               </span>
                             </td>
                             <td
-                              className={`px-4 py-3 whitespace-nowrap text-sm font-medium ${transaction.type === "income" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
+                              className={`px-4 py-3 whitespace-nowrap text-sm font-medium ${isTransfer(transaction) ? "text-app" : transaction.type === "income" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
                             >
-                              {transaction.type === "income" ? "+" : "-"}
+                              {amountSign(transaction)}
                               {formatCurrency(parseFloat(transaction.amount))}
                             </td>
                           </tr>

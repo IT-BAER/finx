@@ -372,7 +372,7 @@ test("C1. realQueryTransactions drops a sharer whose permission has a source_fil
           return { rows: [{ permission_level: "read", source_filter: "[3]" }] };
         }
         if (text.includes("SELECT name FROM sources")) return { rows: [] };
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) {
+        if (text.includes("AS income")) {
           return { rows: [{ income: "0", expense: "0" }] };
         }
         return { rows: [] }; // the main list select
@@ -414,7 +414,7 @@ test("Owner attribution: realQueryTransactions joins users and tags rows/by_owne
             ],
           };
         }
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) {
+        if (text.includes("AS income")) {
           return { rows: [{ income: "0", expense: "1024" }] };
         }
         // main list select
@@ -456,7 +456,7 @@ test("Owner attribution: realQueryTransactions omits by_owner when the user has 
     exports: {
       query: async (text) => {
         if (text.includes("sharing_permissions")) return { rows: [] };
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) return { rows: [{ income: "0", expense: "0" }] };
+        if (text.includes("AS income")) return { rows: [{ income: "0", expense: "0" }] };
         return { rows: [] };
       },
     },
@@ -672,7 +672,7 @@ test("bounds: query_transactions clamps an oversized limit to 30, not 50", async
       query: async (text, params) => {
         calls.push({ text, params });
         if (text.includes("sharing_permissions")) return { rows: [] };
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) {
+        if (text.includes("AS income")) {
           return { rows: [{ income: "0", expense: "0" }] };
         }
         return { rows: [] };
@@ -702,7 +702,7 @@ test("Correction 1: realQueryTransactions expands category_id to a same-name sub
       query: async (text, params) => {
         calls.push({ text, params });
         if (text.includes("sharing_permissions")) return { rows: [] };
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) {
+        if (text.includes("AS income")) {
           return { rows: [{ income: "0", expense: "0" }] };
         }
         return { rows: [] };
@@ -840,7 +840,7 @@ test("realQueryTransactions splits q into words and matches any of them", async 
       query: async (text, params) => {
         calls.push({ text, params });
         if (text.includes("sharing_permissions")) return { rows: [] };
-        if (text.includes("COALESCE(SUM(CASE WHEN t.type = 'income'")) {
+        if (text.includes("AS income")) {
           return { rows: [{ income: "0", expense: "0" }] };
         }
         return { rows: [] };
@@ -861,4 +861,19 @@ test("realQueryTransactions splits q into words and matches any of them", async 
 
   delete require.cache[require.resolve("../config/db")];
   delete require.cache[require.resolve("../services/aiChat")];
+});
+
+test("balances tool lists the ledger accounts and totals the requester's net worth", () => {
+  const { balancesToolResult } = require("../services/aiChat");
+  const out = balancesToolResult([
+    { name: "Joint", balance: 30, isSynced: false, accountType: "bank", includeInNetWorth: true, isArchived: false, isShared: false },
+    { name: "Theirs", balance: 500, isSynced: false, accountType: "savings", includeInNetWorth: true, isArchived: false, isShared: true },
+    { name: "Loan", balance: -100, isSynced: false, accountType: "loan", includeInNetWorth: false, isArchived: true, isShared: false },
+  ]);
+  assert.deepEqual(out.balances[1], {
+    name: "Theirs", balance: 500, is_synced: false, is_account: true, account_type: "savings",
+    include_in_net_worth: true, is_archived: false, is_shared: true,
+  });
+  assert.equal(out.balances.length, 3);
+  assert.equal(out.total, 30);
 });

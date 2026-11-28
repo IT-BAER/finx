@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { mergeCategoryLinks } = require("../utils/categoryTree");
 
 const VALID_TABLES = new Set(["categories", "sources", "targets"]);
 const COL_MAP = {
@@ -317,6 +318,30 @@ async function mergeCategory(req, res) {
       `UPDATE transactions SET category_id = $1 WHERE category_id = $2`,
       [into_category_id, id],
     );
+    // Re-link per user with the pure rule (no self links, no depth 2), then clear the merged id.
+    const linkRes = await db.query(
+      `SELECT user_id, category_id, parent_id FROM category_parents
+        WHERE category_id IN ($1, $2) OR parent_id IN ($1, $2)`,
+      [id, into_category_id],
+    );
+    const byUser = new Map();
+    for (const row of linkRes.rows) {
+      if (!byUser.has(row.user_id)) byUser.set(row.user_id, new Map());
+      byUser.get(row.user_id).set(Number(row.category_id), Number(row.parent_id));
+    }
+    for (const [userId, links] of byUser) {
+      await db.query(
+        `DELETE FROM category_parents WHERE user_id = $1 AND (category_id IN ($2, $3) OR parent_id IN ($2, $3))`,
+        [userId, id, into_category_id],
+      );
+      for (const [child, parent] of mergeCategoryLinks(links, Number(id), Number(into_category_id))) {
+        await db.query(`INSERT INTO category_parents (user_id, category_id, parent_id) VALUES ($1, $2, $3)`, [
+          userId,
+          child,
+          parent,
+        ]);
+      }
+    }
     await db.query(`DELETE FROM categories WHERE id = $1`, [id]);
 
     await db.query("COMMIT");

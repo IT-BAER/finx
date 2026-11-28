@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [v1.6.0] - 2026-11-27
+
+### Added
+- **Transfers.** A transaction can have `type = 'transfer'` (source = from-account, target = to-account, no category). Transfers count in neither income nor expense totals. Clients that do not send `X-FinX-Features: transfers` (app 2.6 and older, a stale web bundle) never receive transfer rows, and their writes to a transfer answer 409 `TRANSFER_REQUIRES_UPDATE`.
+- **Accounts and net worth.** Sources get `is_account`, account type, include-in-net-worth, archive and sort order, backfilled from history (migration 025). Balances follow one ledger rule (`utils/accountLedger.js`); a shared account has one ledger for every member with write access. New: `GET /api/accounts/net-worth` (12-month trend), `PUT /api/sources/:id/account`, `PUT /api/sources/order`.
+- **Exclude from reports.** `transactions.exclude_from_reports` keeps a row out of income/expense totals, budget progress and reports; it still moves the account balance.
+- **Subcategories.** One level of per-user parent links over the global categories (`PUT /api/categories/:id/parent`), roll-ups in reports, and a `category_ids` filter that expands a parent to its children.
+- **Apply rules to past transactions.** `POST /api/merchant-rules/:key/preview` lists matching transactions; `POST /api/transactions/bulk-category` sets the category on the selected ones.
+- **Web app.** Transfer type and exclude flag in the transaction form, an Accounts page with net worth, a category tree editor and a Rules page with apply to past transactions.
+- **Backup before migrations.** When an update brings new migrations for an existing database, `scripts/migrate-db.js` first writes `backups/pre-migrate-<first migration>-<time>.dump` (pg_dump custom format, file mode 0600). `MIGRATE_BACKUP`: `auto` (default) continues with a warning when `pg_dump` is missing or fails, `required` stops the migration, `off` skips the backup. Old dumps are not deleted automatically.
+- `GET /api/health` reports `apiVersion: 3` and the capabilities `transfers`, `excludeFromReports`, `accounts`, `subcategories` and `ruleApply`.
+
+### Changed
+- Every income/expense aggregate uses one inclusion rule (`utils/txnInclusion.js`).
+- The web app stores an income as source = payer and target = own account, like the app.
+- Renaming an account also renames its income-side target and the rules that name it. A rename onto a name in use answers 409 `NAME_TAKEN` or `NAME_IN_USE` instead of merging histories.
+
+### Fixed
+- **Web incomes with swapped sides.** Migration 025 repairs incomes that older web versions stored as account -> payer. App incomes whose target is already an own account are left unchanged.
+- Shared-account source filters run in SQL, so page, count and totals agree.
+
 ## [v1.5.2] - 2026-11-08
 
 ### Security

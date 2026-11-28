@@ -1,3 +1,5 @@
+import { rollUpByParent, drillIntoParent } from "../utils/categoryTree";
+import { useCategories } from "../hooks/useQueries";
 import { useState, useEffect, useRef } from "react";
 import SvgDonut from "../components/SvgDonut.jsx";
 import { useTranslation } from "../hooks/useTranslation";
@@ -20,6 +22,8 @@ import SummaryCards from "../components/SummaryCards.jsx";
 import { AnimatedPage, AnimatedSection, AnimatedStagger, AnimatedItem } from "../components/AnimatedPage";
 
 import Card from "../components/Card";
+import { countsAsExpense, countsAsIncome } from "../utils/txnInclusion";
+import { matchesAccountFilter } from "../utils/accountFilter";
 // Helper function to process filtered transactions into API-like format
 const processFilteredTransactions = (transactions, timeRange, startDate, endDate) => {
   // Group expenses by date
@@ -31,7 +35,7 @@ const processFilteredTransactions = (transactions, timeRange, startDate, endDate
     const date = tx.date;
     const amount = parseFloat(tx.amount) || 0;
 
-    if (tx.type === 'expense') {
+    if (countsAsExpense(tx)) {
       // Daily expenses
       if (!dailyExpenses.has(date)) {
         dailyExpenses.set(date, 0);
@@ -44,7 +48,7 @@ const processFilteredTransactions = (transactions, timeRange, startDate, endDate
         expenseByCategory.set(category, 0);
       }
       expenseByCategory.set(category, expenseByCategory.get(category) + amount);
-    } else if (tx.type === 'income') {
+    } else if (countsAsIncome(tx)) {
       // Income by date
       if (!incomeByDate.has(date)) {
         incomeByDate.set(date, 0);
@@ -104,6 +108,9 @@ const getEmptyReportData = () => ({
 });
 
 const Reports = () => {
+  const [catDrill, setCatDrill] = useState(null); // parent category name the donut is drilled into
+  const { data: catTreeData } = useCategories();
+  const catTree = Array.isArray(catTreeData) ? catTreeData : catTreeData?.categories || [];
   // Hooks that provide user/theme/i18n must be called before using their values
   const { isIncomeTrackingDisabled, user } = useAuth();
   const { t, formatCurrency, formatDate, language, formatPercent } = useTranslation();
@@ -166,7 +173,7 @@ const Reports = () => {
           const all = await offlineAPI.getAllTransactions();
           const expenseSourceIds = new Set(
             (all || [])
-              .filter((t) => String(t.type).toLowerCase() === "expense" && t.source_id != null)
+              .filter((t) => ["expense", "transfer"].includes(String(t.type).toLowerCase()) && t.source_id != null)
               .map((t) => String(t.source_id)),
           );
           if (expenseSourceIds.size > 0) {
@@ -404,23 +411,14 @@ const Reports = () => {
                 return d >= start && d <= end;
               });
 
-              // Apply source filtering: expenses by source_id; incomes by target_name mapped to selected source names (case-insensitive)
+              // Account filter: expenses by source_id, incomes by target name, transfers on either side
               const selectedIdSet = new Set(selectedSources.map((id) => String(id)));
               const selectedNameSet = new Set(
                 (sources || [])
                   .filter((s) => selectedIdSet.has(String(s.id)))
                   .map((s) => String(s.name || "").trim().toLowerCase())
               );
-              filtered = filtered.filter((tx) => {
-                const typ = String(tx.type || '').toLowerCase();
-                if (typ === 'expense' || typ === 'income') {
-                  // For BOTH Income and Expense, the User's Account is in source_id
-                  // (Because AddTransaction swaps them for Income)
-                  const sourceId = String(tx.source_id || tx.source || '');
-                  return selectedIdSet.has(sourceId);
-                }
-                return false;
-              });
+              filtered = filtered.filter((tx) => matchesAccountFilter(tx, selectedIdSet, selectedNameSet));
 
               // Process filtered transactions to create API-like response structure
               res = { data: { data: processFilteredTransactions(filtered, timeRange, startDate, endDate) } };
@@ -1324,9 +1322,9 @@ const Reports = () => {
 
               // Determine source id
               let sid = null;
-              if (String(tx.type).toLowerCase() === 'expense') {
+              if (countsAsExpense(tx)) {
                 sid = tx.source_id != null ? String(tx.source_id) : null;
-              } else if (String(tx.type).toLowerCase() === 'income') {
+              } else if (countsAsIncome(tx)) {
                 const tname = String(tx.target_name || '').trim().toLowerCase();
                 const ids = nameToIds.get(tname) || [];
                 if (ids.length > 0) {
@@ -1335,7 +1333,7 @@ const Reports = () => {
               }
               if (!sid) return;
 
-              if (String(tx.type).toLowerCase() === 'expense') {
+              if (countsAsExpense(tx)) {
                 if (!bySrcExp.has(sid)) bySrcExp.set(sid, new Array(bucketCount).fill(0));
                 bySrcExp.get(sid)[idx] += Number(tx.amount || 0);
               } else {
@@ -1465,7 +1463,7 @@ const Reports = () => {
             const end = new Date(endDate);
             end.setHours(23, 59, 59, 999);
             let inRangeExpenses = all.filter((tx) => {
-              if (!tx || tx.type !== "expense") return false;
+              if (!countsAsExpense(tx)) return false;
               const d = new Date(tx.date);
               return d >= start && d <= end;
             });
@@ -1706,11 +1704,23 @@ const Reports = () => {
       {/* Summary Cards */}
       {reportData?.summary && (
           <SummaryCards
-            summary={reportData.summary}
-            timeRange={timeRange}
-            startDate={getDateRange().startDate}
-            endDate={getDateRange().endDate}
-            dailyExpensesSeries={dailyExpensesData || []}
+            totalIncome={totalIncome}
+            totalExpenses={totalExpensesValue}
+            netSavings={netSavings}
+            averageExpense={(() => {
+              const { startDate: s, endDate: e } = getDateRange();
+              if (!s || !e) return 0;
+              const days = Math.ceil(Math.abs(new Date(e) - new Date(s)) / (1000 * 60 * 60 * 24)) + 1;
+              const total = (dailyExpensesData || []).reduce((sum, item) => sum + parseFloat(item.total || 0), 0);
+              if (timeRange === 'yearly') return total / 12;
+              if (timeRange === 'monthly') { const weeks = days / 7; return weeks > 0 ? total / weeks : 0; }
+              return days > 0 ? total / days : 0;
+            })()}
+            averageLabel={
+              timeRange === 'yearly' ? (t("monthlyExpenses") || "Monthly Expenses")
+              : timeRange === 'monthly' ? (t("weeklyExpenses") || "Weekly Expenses")
+              : t("dailyExpenses")
+            }
             incomeTrackingDisabled={isIncomeTrackingDisabled}
           />
       )}
@@ -1748,18 +1758,36 @@ const Reports = () => {
           <div className="card-body h-full flex flex-col min-h-0">
             <h3 className="text-xl font-semibold mb-6">{t("expensesByCategory")}</h3>
             {reportData?.category?.labels?.length > 0 ? (() => {
-              const catLabels = reportData.category.labels || [];
-              const catData = (reportData.category.datasets?.[0]?.data || []).map((v) => Number(v || 0));
-              const catColors = reportData.category.datasets?.[0]?.backgroundColor || [];
+              // Roll up by parent category; a drillable parent opens its children and "<Parent> other".
+              const rawLabels = reportData.category.labels || [];
+              const rawColors = reportData.category.datasets?.[0]?.backgroundColor || [];
+              const baseRows = rawLabels.map((name, i) => ({ name, total: Number(reportData.category.datasets?.[0]?.data?.[i] || 0) }));
+              const drilled = catDrill ? drillIntoParent(baseRows, catDrill, catTree, (p) => t("categoryOther", { parent: p })) : [];
+              const catItems = drilled.length > 0 ? drilled : rollUpByParent(baseRows, catTree);
+              const selectCat = (idx) => {
+                const item = catItems[idx];
+                if (item?.drillable && !catDrill) setCatDrill(item.name);
+              };
+              const catLabels = catItems.map((i) => i.name);
+              const catData = catItems.map((i) => i.total);
+              const rawColorByLabel = new Map(rawLabels.map((l, i) => [l, rawColors[i]]));
+              const freshColors = assignCategoryColors(catLabels);
+              const catColors = catLabels.map((l) => rawColorByLabel.get(l) || freshColors.get(l));
               // Integer shares that sum to exactly 100, shown in the donut centre, legend and table.
               const catShares = percentShares(catData);
               const catSubLabels = catData.map((v, i) => `${formatCurrency(v)} · ${formatPercent(catShares[i], 0)}`);
               return (
               <>
+                {catDrill && (
+                  <button type="button" className="text-sm text-cyan-600 hover:underline mb-2 self-start" onClick={() => setCatDrill(null)}>
+                    ← {t("allCategories")} · {catDrill}
+                  </button>
+                )}
                 {/* Mobile: custom scrollable legend with amounts */}
                 <div className="md:hidden">
                   <motion.div key={`category-chart-mobile-${timeRange}`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3 }} className="w-full h-44">
                     <SvgDonut
+                      onSelect={selectCat}
                       values={catData}
                       colors={catColors}
                       labels={catLabels}
@@ -1773,6 +1801,7 @@ const Reports = () => {
                 <div className="hidden md:flex items-center gap-6 h-full flex-1">
                   <motion.div key={`category-chart-desktop-${timeRange}`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3 }} className="flex-2 flex-1 h-full min-w-0 overflow-hidden p-2 flex items-center justify-center" style={{ minHeight: 0 }}>
                     <SvgDonut
+                      onSelect={selectCat}
                       values={catData}
                       colors={catColors}
                       labels={catLabels}
@@ -1789,7 +1818,7 @@ const Reports = () => {
                           const amount = catData[idx] || 0;
                           const color = catColors[idx % catColors.length] || "#999";
                           return (
-                            <tr key={`${label}-${idx}`} className="h-9">
+                            <tr key={`${label}-${idx}`} className={`h-9 ${catItems[idx]?.drillable && !catDrill ? "cursor-pointer hover:opacity-80" : ""}`} onClick={() => selectCat(idx)}>
                               <td className="align-middle pr-3">
                                 <div className="flex items-center min-w-0">
                                   <span className="inline-block h-2.5 w-2.5 rounded-full mr-3 shrink-0" style={{ backgroundColor: color }} aria-hidden="true" />
