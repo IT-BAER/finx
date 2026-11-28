@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `GET /api/categories` returns the same id for a duplicate category name on every call: the row the user's subcategory links use, else the lowest id. An arbitrary pick could drop a linked subcategory from the list.
+- The dashboard source filter (`source_ids`) also applies to daily expenses, weekly totals, income by date and recent transactions, and to expenses by category.
+
 ## [v1.6.0] - 2026-11-27
 
 ### Added
