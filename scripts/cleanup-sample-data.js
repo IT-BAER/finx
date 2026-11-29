@@ -1,63 +1,37 @@
-const { Pool } = require("pg");
-require("dotenv").config();
-
-const pool = new Pool({
-  user: process.env.DB_USER,
-  host: process.env.DB_HOST,
-  database: process.env.DB_NAME,
-  password: process.env.DB_PASSWORD,
-  port: process.env.DB_PORT,
-});
-
-async function cleanupSampleData() {
+/**
+ * Deletes every is_sample row of ALL users in one transaction (transactions first, they
+ * reference the taxonomy). Uses the shared pool and never ends it: the admin API calls this
+ * repeatedly in one process. Throws on failure so the caller can report it.
+ */
+async function cleanupSampleData(pool = require("../config/db").pool) {
+  const client = await pool.connect();
   try {
-    console.log("Cleaning up sample data...");
-
-    // Remove admin user ID check - delete all sample data regardless of owner
-
-    // Delete all sample transactions
-    await pool.query("DELETE FROM transactions WHERE is_sample = true");
-
-    // Delete all sample categories
-    await pool.query("DELETE FROM categories WHERE is_sample = true");
-
-    // Delete all sample sources
-    await pool.query("DELETE FROM sources WHERE is_sample = true");
-
-    // Delete all sample targets
-    await pool.query("DELETE FROM targets WHERE is_sample = true");
-
-    // Also delete sample data from admin user's tables
-    const adminUser = await pool.query(
-      "SELECT id FROM users WHERE is_admin = true LIMIT 1",
-    );
-    const adminUserId = adminUser.rows[0]?.id;
-
-    if (adminUserId) {
-      await pool.query(
-        "DELETE FROM transactions WHERE user_id = $1 AND is_sample = true",
-        [adminUserId],
-      );
-      await pool.query(
-        "DELETE FROM categories WHERE user_id = $1 AND is_sample = true",
-        [adminUserId],
-      );
-      await pool.query(
-        "DELETE FROM sources WHERE user_id = $1 AND is_sample = true",
-        [adminUserId],
-      );
-      await pool.query(
-        "DELETE FROM targets WHERE user_id = $1 AND is_sample = true",
-        [adminUserId],
-      );
-    }
-
-    console.log("Sample data cleanup completed!");
-  } catch (error) {
-    console.error("Error cleaning up sample data:", error);
+    await client.query("BEGIN");
+    await client.query("DELETE FROM transactions WHERE is_sample = true");
+    await client.query("DELETE FROM categories WHERE is_sample = true");
+    await client.query("DELETE FROM sources WHERE is_sample = true");
+    await client.query("DELETE FROM targets WHERE is_sample = true");
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
   } finally {
-    await pool.end();
+    client.release();
   }
+}
+
+// `npm run cleanup-db`
+if (require.main === module) {
+  cleanupSampleData().then(
+    () => {
+      console.log("Sample data cleanup completed");
+      process.exit(0);
+    },
+    (err) => {
+      console.error("Sample data cleanup failed:", err);
+      process.exit(1);
+    },
+  );
 }
 
 module.exports = cleanupSampleData;
