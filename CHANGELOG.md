@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [v1.6.2] - 2026-11-29
+
+### Fixed
+- Admin "Remove sample data" works more than once per server process and reports a failure instead of a false success: `scripts/cleanup-sample-data.js` uses the shared pool, deletes all sample rows in one transaction and rethrows errors. `npm run cleanup-db` runs the cleanup again (it only defined the function before).
+
 ## [v1.6.1] - 2026-11-29
 
 ### Fixed
