@@ -4,6 +4,7 @@ import { useTranslation } from "../hooks/useTranslation";
 import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import Card from "./Card";
+import GoalIcon from "./GoalIcon.jsx";
 
 export default function QuickGoalsCard({ className = "" }) {
   const { t, formatCurrency } = useTranslation();
@@ -43,11 +44,6 @@ export default function QuickGoalsCard({ className = "" }) {
     fetchGoals();
     return () => { cancelled = true; };
   }, []);
-
-  const emojiMap = {
-    savings: "💰", vacation: "✈️", car: "🚗", house: "🏠",
-    education: "🎓", emergency: "🛟", gift: "🎁", tech: "💻",
-  };
 
   if (loading) {
     return (
@@ -143,7 +139,7 @@ export default function QuickGoalsCard({ className = "" }) {
                       strokeDasharray={circumference} strokeDashoffset={ringOffset}
                       className="progress-ring-circle" />
                   </svg>
-                  <span className="absolute text-sm">{emojiMap[goal.icon] || "🎯"}</span>
+                  <GoalIcon icon={goal.icon} color={goal.color || "#06b6d4"} size={16} className="absolute text-sm" />
                 </div>
 
                 <div className="flex-1 min-w-0">

@@ -7,6 +7,7 @@ import Button from "../components/Button.jsx";
 import Modal from "../components/Modal.jsx";
 import Input from "../components/Input.jsx";
 import Icon from "../components/Icon.jsx";
+import GoalIcon from "../components/GoalIcon.jsx";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage";
 import { KpiTiles, COIN, BARS, TARGET, FLAG } from "../components/SummaryCards.jsx";
 import {
@@ -291,12 +292,6 @@ const Goals = () => {
     }).format(amount);
   };
 
-  // Get icon emoji
-  const getIconEmoji = (iconId) => {
-    const icon = GOAL_ICONS.find((i) => i.id === iconId);
-    return icon?.emoji || "🎯";
-  };
-
   // Calculate progress percentage
   const getProgress = (goal) => {
     if (goal.target_amount <= 0) return 0;
@@ -328,9 +323,7 @@ const Goals = () => {
         {/* Header */}
         <div className="flex items-start justify-between mb-4">
           <div className="flex items-center gap-3">
-            <span className="text-2xl" role="img" aria-label={goal.icon}>
-              {getIconEmoji(goal.icon)}
-            </span>
+            <GoalIcon icon={goal.icon} color={goal.color || "#06b6d4"} size={28} className="text-2xl" />
             <div>
               <h3 className={`font-semibold text-lg ${goal.is_completed ? "line-through opacity-60" : ""}`}>
                 {goal.name}
@@ -692,7 +685,7 @@ const Goals = () => {
           {selectedGoal && (
             <div className={`p-4 rounded-lg bg-surface-muted`}>
               <div className="flex items-center gap-2 mb-2">
-                <span className="text-xl">{getIconEmoji(selectedGoal.icon)}</span>
+                <GoalIcon icon={selectedGoal.icon} color={selectedGoal.color || "#06b6d4"} size={22} className="text-xl" />
                 <span className="font-medium">{selectedGoal.name}</span>
               </div>
               <div className="text-sm text-muted">
@@ -767,7 +760,7 @@ const Goals = () => {
           {selectedGoal && (
             <div className={`p-4 rounded-lg bg-surface-muted`}>
               <div className="flex items-center gap-2">
-                <span className="text-xl">{getIconEmoji(selectedGoal.icon)}</span>
+                <GoalIcon icon={selectedGoal.icon} color={selectedGoal.color || "#06b6d4"} size={22} className="text-xl" />
                 <span className="font-medium">{selectedGoal.name}</span>
               </div>
               <div className="text-sm text-muted mt-1">
