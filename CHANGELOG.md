@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [v1.6.3] - 2026-12-07
+
+### Added
+- Web goals show the icons the next FinX Android app can save: Material icons (`mi:<name>`, 125 curated) and any emoji, besides the 10 classic keys. Unknown values show 🎯 and are kept unchanged when a goal is edited.
+
+### Fixed
+- The dashboard goals card used its own icon table, so some classic icons (home, education, emergency, health, other) showed the wrong emoji or 🎯.
+- The contribute button text on a light goal color is black instead of an unreadable white.
+
+### Security
+- Dependencies updated within their version ranges, including react-router 7.18.7 (GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj, GHSA-mjj8-rxh9-q8f5).
+
 ## [v1.6.2] - 2026-11-29
 
 ### Fixed
