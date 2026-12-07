@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseGoalIcon } from "./goalIcon";
+import { contentColorOn, parseGoalIcon } from "./goalIcon";
 
 const known = { directions_car: [["path", { d: "M0 0" }]] };
 const p = (v) => parseGoalIcon(v, known);
@@ -19,4 +19,24 @@ describe("parseGoalIcon (same table as the app's IconValueTest)", () => {
   it("other prefix", () => expect(p("em:🐶")).toEqual({ kind: "unknown" }));
   it("50 code points allowed", () => expect(p("😀".repeat(50)).kind).toBe("emoji"));
   it("51 code points rejected", () => expect(p("😀".repeat(51))).toEqual({ kind: "unknown" }));
+});
+
+describe("contentColorOn (same rule as the app's ColorHex.needsDarkContent)", () => {
+  it("black where white has less than 3:1", () => {
+    expect(contentColorOn("#06b6d4")).toBe("#000000");
+    expect(contentColorOn("#eab308")).toBe("#000000");
+    expect(contentColorOn("#ffffff")).toBe("#000000");
+  });
+  it("white on dark and mid colors", () => {
+    expect(contentColorOn("#8b5cf6")).toBe("#ffffff");
+    expect(contentColorOn("#ef4444")).toBe("#ffffff");
+    expect(contentColorOn("#000000")).toBe("#ffffff");
+  });
+  it("upper case hex", () => expect(contentColorOn("#FDE047")).toBe("#000000"));
+  it("invalid or missing color stays white", () => {
+    expect(contentColorOn(null)).toBe("#ffffff");
+    expect(contentColorOn("")).toBe("#ffffff");
+    expect(contentColorOn("#fff")).toBe("#ffffff");
+    expect(contentColorOn("red")).toBe("#ffffff");
+  });
 });

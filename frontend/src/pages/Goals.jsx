@@ -8,6 +8,7 @@ import Modal from "../components/Modal.jsx";
 import Input from "../components/Input.jsx";
 import Icon from "../components/Icon.jsx";
 import GoalIcon from "../components/GoalIcon.jsx";
+import { contentColorOn } from "../utils/goalIcon";
 import { AnimatedPage, AnimatedSection } from "../components/AnimatedPage";
 import { KpiTiles, COIN, BARS, TARGET, FLAG } from "../components/SummaryCards.jsx";
 import {
@@ -426,7 +427,7 @@ const Goals = () => {
             }}
             title={t("addContribution") || "Add contribution"}
           >
-            <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-5 h-5" style={{ color: contentColorOn(goal.color || "#06b6d4") }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
             </svg>
           </motion.button>
