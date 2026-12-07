@@ -50,21 +50,32 @@ git reset --hard "$TAG" 2>&1 || fail "git reset --hard $TAG failed"
 log "Installing backend dependencies..."
 npm ci --omit=dev 2>&1 || npm install --omit=dev 2>&1 || fail "npm install failed"
 
-# ── 4. Build frontend ───────────────────────────────────────────────────────
+# ── 4. Build frontend (non-fatal — backend restart must not hinge on it) ─────
+# A frontend build hiccup must NOT abort the update and leave new code on disk
+# with the OLD process still running.
 if [ -d "$ROOT/frontend" ]; then
-  log "Installing frontend dependencies..."
   cd "$ROOT/frontend"
-  npm ci 2>&1 || npm install 2>&1 || fail "Frontend npm install failed"
-
-  log "Building frontend..."
-  npm run build 2>&1 || fail "Frontend build failed"
+  # --include=dev is REQUIRED: this script inherits NODE_ENV=production, which
+  # makes npm omit devDependencies — and the build tool (vite) is a devDep, so a
+  # plain `npm ci` here yields "vite: not found".
+  log "Installing frontend dependencies (incl. dev)..."
+  if npm ci --include=dev 2>&1 || npm install --include=dev 2>&1; then
+    log "Building frontend..."
+    if ! npm run build 2>&1; then
+      echo "$LOG_PREFIX WARNING: frontend build failed — continuing with backend update" >&2
+    fi
+  else
+    echo "$LOG_PREFIX WARNING: frontend dependency install failed — skipping frontend build" >&2
+  fi
   cd "$ROOT"
 fi
 
-# ── 5. Fix ownership ────────────────────────────────────────────────────────
-if id "$FINX_USER" &>/dev/null; then
+# ── 5. Fix ownership (root only, non-fatal) ──────────────────────────────────
+# As the app user, files git/npm just created are already ours, and a non-root
+# chown of a root-owned file would abort the script before the restart.
+if [ "$(id -u)" = "0" ] && id "$FINX_USER" &>/dev/null; then
   log "Fixing file ownership to $FINX_USER..."
-  chown -R "$FINX_USER:$FINX_USER" "$ROOT"
+  chown -R "$FINX_USER:$FINX_USER" "$ROOT" || echo "$LOG_PREFIX WARNING: chown failed — continuing" >&2
 fi
 
 # ── 6. Remove maintenance flag ──────────────────────────────────────────────
