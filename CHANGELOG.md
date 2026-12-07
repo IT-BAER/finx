@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [v1.6.4] - 2026-12-07
+
+### Fixed
+- Auto-update failed at the frontend build with "vite: not found" (the service environment sets NODE_ENV=production, so npm skipped dev dependencies). The update then stopped before the restart: new code on disk, old process running, and no retry. The frontend is now built with dev dependencies, and a frontend failure only logs a warning so the backend still restarts.
+- Auto-update no longer stops when a file in the install folder belongs to root (for example after a manual `git pull` as root): the ownership fix runs only as root and cannot fail the update.
+- If your server is stuck on an older version (install folder `/opt/finx`, service user `finx`): run `sudo chown -R finx:finx /opt/finx`, `sudo -u finx git -C /opt/finx fetch --tags`, `sudo -u finx git -C /opt/finx reset --hard v1.6.4`, then `sudo -u finx bash /opt/finx/scripts/update.sh v1.6.4` once.
+
 ## [v1.6.3] - 2026-12-07
 
 ### Added
